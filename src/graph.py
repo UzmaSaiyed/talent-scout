@@ -40,6 +40,8 @@ def intake(state: AgentState) -> AgentState:
         "clarification_answers": [],
         "clarification_rounds": 0,
         "postings": [],
+        "raw_posting_count": 0,
+        "tool_calls": [],
         "fetch_attempts": 0,
         "run_notes": ["intake: request received"],
     }
@@ -110,6 +112,9 @@ def fetch_postings(state: AgentState) -> AgentState:
     )
     return {
         "postings": postings,
+        "raw_posting_count": state["raw_posting_count"] + len(results.raw_jobs),
+        "tool_calls": state["tool_calls"]
+        + [{"attempt": attempts} | call for call in results.calls],
         "fetch_attempts": attempts,
         "run_notes": [f"fetch_postings: {note}" for note in [*results.notes, summary]],
         "errors": [f"fetch_postings: {error}" for error in results.errors],

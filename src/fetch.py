@@ -39,6 +39,8 @@ class SearchResults:
     """What one round of searching produced."""
 
     raw_jobs: list[Any] = field(default_factory=list)
+    # One entry per executed tool call, in the form stored in AgentState.tool_calls.
+    calls: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -57,11 +59,20 @@ def execute_call(call: ToolCall, results: SearchResults) -> ToolMessage:
         message = ToolMessage(text, tool_call_id=call["id"])
     line = f"{call['name']}({call['args']}) -> {message.content}"
     # Only a successful search has an artifact.
+    found = message.artifact or {"source": None, "results": []}
+    results.calls.append(
+        {
+            "name": call["name"],
+            "args": call["args"],
+            "source": found["source"],
+            "result_count": len(found["results"]),
+        }
+    )
     if message.artifact is None:
         results.add_error(line)
     else:
         results.notes.append(line)
-        results.raw_jobs.extend(message.artifact["results"])
+        results.raw_jobs.extend(found["results"])
     return message
 
 

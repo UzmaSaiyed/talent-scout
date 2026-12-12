@@ -153,7 +153,7 @@ def fetch_from_api(params: dict[str, Any]) -> dict:
 
 
 def find_jobs(params: dict[str, Any]) -> tuple[dict, str]:
-    """Return the response for a search and where it came from."""
+    """Return the response for a search and its source: "cache", "fixture" or "API"."""
     cached = read_cache(params)
     if cached is not None:
         return cached, "cache"
@@ -161,7 +161,7 @@ def find_jobs(params: dict[str, Any]) -> tuple[dict, str]:
         saved = read_fixture(params)
         if saved is None:
             raise SearchError("offline mode is on and this search is not saved")
-        return saved, "fixture, age limit not applied"
+        return saved, "fixture"
     response = fetch_from_api(params)
     write_cache(params, response)
     return response, "API"
@@ -193,8 +193,9 @@ def search_jobs(
     except Exception as error:
         return f"Error: search failed ({type(error).__name__})", None
     total = response.get("count", "unknown")
-    summary = f"{len(response['results'])} postings on page {page} of {total} matches ({source})"
-    return summary, response
+    detail = "fixture, age limit not applied" if source == "fixture" else source
+    summary = f"{len(response['results'])} postings on page {page} of {total} matches ({detail})"
+    return summary, {"source": source, "results": response["results"]}
 
 
 def describe_bad_arguments(error: ValidationError) -> str:

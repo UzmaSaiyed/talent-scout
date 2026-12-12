@@ -105,6 +105,11 @@ class AgentState(TypedDict, total=False):
     search_plan: SearchPlan
     # Postings found so far. Each fetch replaces the list, so it must return all of them.
     postings: list[Posting]
+    # Search results received in all fetches, before any were removed.
+    raw_posting_count: int
+    # Every tool call made: attempt, name, args, source ("cache", "fixture", "API", or
+    # None if it failed) and result_count. Plain dicts, so checkpoints can store them.
+    tool_calls: list[dict[str, Any]]
     # Number of fetches completed; stops the broaden loop from running forever.
     fetch_attempts: int
     # Numbers computed in Python from the postings, never by the LLM.

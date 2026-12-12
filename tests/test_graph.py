@@ -98,6 +98,9 @@ def test_too_few_postings_broaden_and_merge(mock_llm, adzuna_response):
 
     assert [posting.id for posting in state["postings"]] == [str(job["id"]) for job in jobs[:4]]
     assert state["fetch_attempts"] == 2
+    assert state["raw_posting_count"] == 6
+    calls = [(call["attempt"], call["source"]) for call in state["tool_calls"]]
+    assert calls == [(1, "cache"), (1, None), (2, "cache")]
     plan = state["search_plan"]
     assert plan.title_variants == ["data analyst", "bi analyst", "reporting analyst"]
     assert (plan.where, plan.max_days_old) == ("Karnataka", 60)
@@ -128,7 +131,8 @@ def test_second_request_does_not_inherit_postings(mock_llm):
     mock_llm(CLEAR, CLEAR, searches=[search_reply(FIXTURE_ARGS)])
     graph = build_graph()
     assert graph.invoke({"raw_request": "Data Analyst"}, CONFIG)["postings"]
-    assert graph.invoke({"raw_request": "Data Analyst"}, CONFIG)["postings"] == []
+    second = graph.invoke({"raw_request": "Data Analyst"}, CONFIG)
+    assert (second["postings"], second["tool_calls"], second["raw_posting_count"]) == ([], [], 0)
 
 
 def test_unclear_request_pauses_then_resumes_with_answers(mock_llm):

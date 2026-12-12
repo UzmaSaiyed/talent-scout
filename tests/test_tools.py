@@ -68,7 +68,8 @@ def test_same_search_calls_api_once(online, adzuna_response):
     second = search(what=" data  ANALYST ", country="IN")
     assert get.call_count == 1
     assert "(cache)" in second.content
-    assert second.artifact == first.artifact
+    assert (first.artifact["source"], second.artifact["source"]) == ("API", "cache")
+    assert second.artifact["results"] == first.artifact["results"]
 
 
 def test_empty_result_is_cached(online):
@@ -154,6 +155,7 @@ def test_offline_uses_matching_fixture_for_any_age():
     for days in (30, 60):
         message = search(max_days_old=days)
         assert "(fixture, age limit not applied)" in message.content
+        assert message.artifact["source"] == "fixture"
         assert len(message.artifact["results"]) == 50
 
 

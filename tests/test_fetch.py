@@ -126,6 +126,10 @@ def test_run_searches_reports_error_to_model_and_continues():
     results = run_searches(tool_llm(search_reply(failing), search_reply(FIXTURE_ARGS)), PLAN)
     assert len(results.raw_jobs) == 50
     assert len(results.notes) == 2
+    assert results.calls == [
+        {"name": "search_jobs", "args": failing, "source": None, "result_count": 0},
+        {"name": "search_jobs", "args": FIXTURE_ARGS, "source": "fixture", "result_count": 50},
+    ]
     assert len(results.errors) == 1 and "offline mode" in results.errors[0]
 
 
