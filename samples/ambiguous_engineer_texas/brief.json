@@ -1,0 +1,85 @@
+{
+  "summary": "We analysed 49 postings for Software Engineer in Austin from the last 30 days. The hiring outlook is Hard to fill.",
+  "insights": [
+    {
+      "text": "Adzuna lists 1,063 postings in the last 30 days; this brief analyses 49 of them.",
+      "confidence": "Medium",
+      "n_postings": 1063,
+      "evidence": "demand"
+    },
+    {
+      "text": "Salaries are reported in 6 of 49 postings (12%), with a median of USD 169,000. Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.345, within the 0.5 limit.",
+      "confidence": "Low",
+      "n_postings": 6,
+      "evidence": "salary"
+    },
+    {
+      "text": "Pay is disclosed in 6 of 49 postings (12%).",
+      "confidence": "High",
+      "n_postings": 49,
+      "evidence": "disclosure"
+    },
+    {
+      "text": "42 of 49 postings (86%) were posted in the last 14 days, so rivals are hiring now.",
+      "confidence": "High",
+      "n_postings": 49,
+      "evidence": "recency"
+    },
+    {
+      "text": "The top employer is Elastic with 12 of 49 postings (24%).",
+      "confidence": "High",
+      "n_postings": 49,
+      "evidence": "employers"
+    },
+    {
+      "text": "java (5 of 49, 10%) is the most frequent skill. Note: descriptions are truncated, so shares are a lower bound.",
+      "confidence": "Medium",
+      "n_postings": 49,
+      "evidence": "skills"
+    }
+  ],
+  "recommendations": {
+    "job_title": "Software Engineer",
+    "salary_band": {
+      "min": 138750,
+      "max": 197000,
+      "currency": "USD",
+      "period": "year"
+    },
+    "top_skills": [
+      "java",
+      "python",
+      "linux",
+      "c++",
+      "c/c++"
+    ]
+  },
+  "hiring_outlook": {
+    "label": "Hard to fill",
+    "reason": "Adzuna lists 1,063 postings for 'software engineer' in Austin, 42 of 49 postings (86%) were posted in the last 14 days, and advertised pay is unclear: 6 of 49 postings (12%) give pay and the middle half of salaries spans 34% of the median."
+  },
+  "run_notes": {
+    "questions_asked": [
+      "Which engineering discipline, e.g. software, mechanical or civil?",
+      "Should we search all of Texas or a specific city?",
+      "Which city in Texas: Houston, Dallas, Austin, or another specific city?"
+    ],
+    "answers_given": [
+      "software",
+      "city in texas",
+      "austin"
+    ],
+    "data_source": "Adzuna job postings, Austin",
+    "time_window": "last 30 days (postings dated 2026-11-12 to 2026-12-11)",
+    "postings_analysed": 49,
+    "api_calls": 1,
+    "served_from_cache": false,
+    "assumptions": [
+      "salaries are annualised: hourly, daily and monthly pay is converted to a yearly amount",
+      "descriptions are truncated by Adzuna, so skill shares are a lower bound",
+      "Adzuna is the only source, so jobs advertised only elsewhere are missing",
+      "salaries predicted by Adzuna are excluded"
+    ],
+    "problems": []
+  }
+}
