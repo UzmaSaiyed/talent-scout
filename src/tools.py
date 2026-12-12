@@ -195,7 +195,13 @@ def search_jobs(
     total = response.get("count", "unknown")
     detail = "fixture, age limit not applied" if source == "fixture" else source
     summary = f"{len(response['results'])} postings on page {page} of {total} matches ({detail})"
-    return summary, {"source": source, "results": response["results"]}
+    # None rather than 0 when missing, because 0 would mean there is no demand.
+    count = response.get("count")
+    return summary, {
+        "source": source,
+        "results": response["results"],
+        "total": count if isinstance(count, int) else None,
+    }
 
 
 def describe_bad_arguments(error: ValidationError) -> str:

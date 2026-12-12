@@ -59,13 +59,14 @@ def execute_call(call: ToolCall, results: SearchResults) -> ToolMessage:
         message = ToolMessage(text, tool_call_id=call["id"])
     line = f"{call['name']}({call['args']}) -> {message.content}"
     # Only a successful search has an artifact.
-    found = message.artifact or {"source": None, "results": []}
+    found = message.artifact or {"source": None, "results": [], "total": None}
     results.calls.append(
         {
             "name": call["name"],
             "args": call["args"],
             "source": found["source"],
             "result_count": len(found["results"]),
+            "total_count": found["total"],
         }
     )
     if message.artifact is None:

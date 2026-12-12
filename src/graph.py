@@ -3,7 +3,8 @@
 Print the diagram with: python -m src.graph
 """
 
-from typing import Literal
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -23,6 +24,15 @@ from src.planning import (
     widen_plan,
 )
 from src.state import AgentState, HiringRequest, Posting, SearchPlan
+from src.stats import (
+    COUNTRY_CURRENCY,
+    confidence,
+    pay_is_consistent,
+    recency,
+    salary_summary,
+    share_is_consistent,
+    top_employers,
+)
 
 # One normal fetch plus one broader one, to limit API use and waiting time.
 MAX_FETCH_ATTEMPTS = 2
@@ -41,6 +51,7 @@ def intake(state: AgentState) -> AgentState:
         "clarification_rounds": 0,
         "postings": [],
         "raw_posting_count": 0,
+        "market_total_count": None,
         "tool_calls": [],
         "fetch_attempts": 0,
         "run_notes": ["intake: request received"],
@@ -93,6 +104,12 @@ def plan_search(state: AgentState) -> AgentState:
     }
 
 
+def largest_search(tool_calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the search with the most matches on Adzuna, or None if no count is known."""
+    counted = [call for call in tool_calls if call["total_count"] is not None]
+    return max(counted, key=lambda call: call["total_count"], default=None)
+
+
 def fetch_postings(state: AgentState) -> AgentState:
     """Run the plan's searches and add the relevant, unique postings to the state."""
     plan = state["search_plan"]
@@ -106,6 +123,10 @@ def fetch_postings(state: AgentState) -> AgentState:
     # Postings from an earlier attempt are kept, because this list replaces the old one.
     postings = dedupe(state["postings"] + relevant)
 
+    tool_calls = state["tool_calls"] + [{"attempt": attempts} | call for call in results.calls]
+    # The maximum, not the sum, because the same posting can match several searches.
+    largest = largest_search(tool_calls)
+
     summary = (
         f"attempt {attempts}: {len(results.raw_jobs)} results, {malformed} malformed, "
         f"{len(parsed) - len(relevant)} irrelevant, {len(postings)} unique postings in total"
@@ -113,8 +134,8 @@ def fetch_postings(state: AgentState) -> AgentState:
     return {
         "postings": postings,
         "raw_posting_count": state["raw_posting_count"] + len(results.raw_jobs),
-        "tool_calls": state["tool_calls"]
-        + [{"attempt": attempts} | call for call in results.calls],
+        "market_total_count": largest["total_count"] if largest else None,
+        "tool_calls": tool_calls,
         "fetch_attempts": attempts,
         "run_notes": [f"fetch_postings: {note}" for note in [*results.notes, summary]],
         "errors": [f"fetch_postings: {error}" for error in results.errors],
@@ -151,10 +172,46 @@ def analyse(state: AgentState) -> AgentState:
     }
 
 
+def compute_stats(state: AgentState) -> AgentState:
+    """Compute the brief's numbers from the postings and Adzuna's match counts."""
+    postings = state["postings"]
+    # Not request.currency: that is what the user wants to read, not what Adzuna sends.
+    # None for a country Adzuna does not cover, which must not end the run.
+    currency = COUNTRY_CURRENCY.get(state["search_plan"].country)
+    salary = salary_summary(postings, currency)
+    share_consistent = share_is_consistent(salary["disclosure_share"], len(postings))
+    largest = largest_search(state["tool_calls"])
+    stats = {
+        "demand": {
+            "market_total_count": state["market_total_count"],
+            # Says what the count covers: after broadening it is usually a larger area.
+            "search": largest["args"] if largest else None,
+            "sample_size": len(postings),
+        },
+        "salary": salary
+        | {
+            "currency": currency,
+            "confidence": confidence(salary["n_with_salary"], pay_is_consistent(salary)),
+            "disclosure_confidence": confidence(len(postings), share_consistent),
+        },
+        "recency": recency(postings, datetime.now(timezone.utc)),
+        "top_employers": top_employers(postings),
+    }
+    note = (
+        f"compute_stats: {len(postings)} postings, {salary['n_with_salary']} usable salaries, "
+        f"{state['market_total_count']} matches on Adzuna"
+    )
+    return {"stats": stats, "run_notes": [note]}
+
+
 def write_brief(state: AgentState) -> AgentState:
-    """Stub: wrap the analysis in a placeholder brief."""
+    """Stub: wrap the analysis and stats in a placeholder brief."""
     return {
-        "brief": {"summary": "stub brief", "analysis": state["analysis"]},
+        "brief": {
+            "summary": "stub brief",
+            "analysis": state["analysis"],
+            "stats": state["stats"],
+        },
         "run_notes": ["write_brief: stub brief"],
     }
 
@@ -186,6 +243,7 @@ def build_graph() -> CompiledStateGraph:
         fetch_postings,
         broaden,
         analyse,
+        compute_stats,
         write_brief,
     ):
         graph.add_node(node.__name__, node)
@@ -198,7 +256,8 @@ def build_graph() -> CompiledStateGraph:
     graph.add_edge("plan_search", "fetch_postings")
     graph.add_conditional_edges("fetch_postings", route_after_fetch)
     graph.add_edge("broaden", "fetch_postings")
-    graph.add_edge("analyse", "write_brief")
+    graph.add_edge("analyse", "compute_stats")
+    graph.add_edge("compute_stats", "write_brief")
     graph.add_edge("write_brief", END)
 
     # LangGraph plans to stop restoring custom types that are not registered here.

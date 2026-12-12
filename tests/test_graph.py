@@ -5,7 +5,13 @@ from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
 from src.clarity import ClarityCheck
-from src.graph import build_graph, print_mermaid, route_after_clarity, route_after_fetch
+from src.graph import (
+    build_graph,
+    largest_search,
+    print_mermaid,
+    route_after_clarity,
+    route_after_fetch,
+)
 from src.planning import PlanDraft
 from src.state import HiringRequest, Posting, SearchPlan
 from src.tools import cache_path, normalise_params, write_cache
@@ -56,16 +62,17 @@ def test_clear_request_never_pauses_and_reaches_end(mock_llm):
         "broaden",
         "fetch_postings",
         "analyse",
+        "compute_stats",
         "write_brief",
     ]
     assert state["fetch_attempts"] == 2
     assert state["brief"]
 
 
-def cache_jobs(args, jobs):
+def cache_jobs(args, jobs, total=None):
     """Save a small result for a search, so the offline tool can find it."""
     params = normalise_params(**({"page": 1} | args))
-    write_cache(params, {"count": len(jobs), "results": jobs})
+    write_cache(params, {"count": len(jobs) if total is None else total, "results": jobs})
     assert cache_path(params).exists()
 
 
@@ -113,6 +120,57 @@ def test_too_few_postings_broaden_and_merge(mock_llm, adzuna_response):
     assert len(state["errors"]) == 1 and state["errors"][0] in notes
 
 
+@pytest.mark.parametrize("totals", [(90, 20, 50), (20, 90, 50), (20, 50, 90)])
+def test_market_total_is_max_across_searches_and_attempts(mock_llm, adzuna_response, totals):
+    second_args = FIXTURE_ARGS | {"what": "bi analyst"}
+    wider_args = FIXTURE_ARGS | {"where": "Karnataka"}
+    searches = [FIXTURE_ARGS, second_args, wider_args]
+    for args, total in zip(searches, totals):
+        cache_jobs(args, adzuna_response["results"][:1], total)
+    failing = FIXTURE_ARGS | {"what": "unsaved"}
+    mock_llm(
+        CLEAR,
+        searches=[
+            search_reply(FIXTURE_ARGS, second_args, failing),
+            AIMessage("done"),
+            search_reply(wider_args),
+        ],
+    )
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert state["fetch_attempts"] == 2
+    assert state["market_total_count"] == 90
+    demand = {"market_total_count": 90, "search": searches[totals.index(90)], "sample_size": 1}
+    assert state["stats"]["demand"] == demand
+
+
+@pytest.mark.parametrize("counts, expected", [([], None), ([None], None), ([None, 0], 0)])
+def test_largest_search_ignores_unknown_counts(counts, expected):
+    largest = largest_search([{"total_count": count} for count in counts])
+    assert (largest and largest["total_count"]) == expected
+
+
+def test_stats_reach_the_brief(mock_llm):
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    stats = state["brief"]["stats"]
+    assert stats == state["stats"]
+    assert stats["demand"]["market_total_count"] == 632
+    assert stats["demand"]["sample_size"] == 44
+    assert stats["salary"]["currency"] == "INR"
+    assert stats["salary"]["confidence"] == "Medium"
+    assert len(stats["top_employers"]) == 5
+    assert stats["recency"]["oldest"] == "2019-06-05"
+
+
+def test_country_without_adzuna_data_does_not_end_the_run(mock_llm):
+    plan = PlanDraft(title_variants=["data analyst", "bi analyst"], country="ae")
+    mock_llm(CLEAR, plan=plan)
+    state = build_graph().invoke({"raw_request": "Data Analyst, Dubai"}, CONFIG)
+    assert state["stats"]["demand"]["market_total_count"] is None
+    assert state["stats"]["salary"]["currency"] is None
+    assert state["stats"]["salary"]["confidence"] == "Low"
+
+
 def test_broaden_works_without_the_llm(mock_llm):
     mock_llm(CLEAR, broader=RuntimeError("down"))
     state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
@@ -133,6 +191,7 @@ def test_second_request_does_not_inherit_postings(mock_llm):
     assert graph.invoke({"raw_request": "Data Analyst"}, CONFIG)["postings"]
     second = graph.invoke({"raw_request": "Data Analyst"}, CONFIG)
     assert (second["postings"], second["tool_calls"], second["raw_posting_count"]) == ([], [], 0)
+    assert second["market_total_count"] is None
 
 
 def test_unclear_request_pauses_then_resumes_with_answers(mock_llm):

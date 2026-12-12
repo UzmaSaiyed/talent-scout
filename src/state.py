@@ -107,13 +107,19 @@ class AgentState(TypedDict, total=False):
     postings: list[Posting]
     # Search results received in all fetches, before any were removed.
     raw_posting_count: int
+    # Demand volume: the most matches Adzuna reported for any one search, which is usually
+    # far more than we fetch. None if no search reported a count.
+    market_total_count: int | None
     # Every tool call made: attempt, name, args, source ("cache", "fixture", "API", or
-    # None if it failed) and result_count. Plain dicts, so checkpoints can store them.
+    # None if it failed), result_count (postings received) and total_count (all matches
+    # on Adzuna, None if unknown). Plain dicts, so checkpoints can store them.
     tool_calls: list[dict[str, Any]]
     # Number of fetches completed; stops the broaden loop from running forever.
     fetch_attempts: int
-    # Numbers computed in Python from the postings, never by the LLM.
+    # What analyse found in the postings.
     analysis: dict[str, Any]
+    # Demand, salary, recency and employer numbers, computed in Python, never by the LLM.
+    stats: dict[str, Any]
     # The finished market brief.
     brief: dict[str, Any]
     # What each node did, for tracing a run. `add` appends instead of overwriting.

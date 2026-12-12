@@ -80,6 +80,14 @@ def test_empty_result_is_cached(online):
 
 
 @pytest.mark.parametrize(
+    "body, expected", [({"count": 632}, 632), ({"count": 0}, 0), ({}, None), ({"count": "?"}, None)]
+)
+def test_total_matches_are_in_the_artifact(online, body, expected):
+    online((200, body | {"results": []}))
+    assert search().artifact["total"] == expected
+
+
+@pytest.mark.parametrize(
     "change", [{"what": "x"}, {"where": "x"}, {"country": "us"}, {"max_days_old": 60}, {"page": 2}]
 )
 def test_different_search_is_not_served_from_cache(online, adzuna_response, change):
