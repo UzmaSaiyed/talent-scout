@@ -46,17 +46,20 @@ def job(low=None, high=None, **changes):
 
 
 def test_summary_without_postings():
-    expected = NO_PAY | {"n_with_salary": 0, "n_missing_end": 0, "disclosure_share": None}
+    expected = NO_PAY | {"n_with_salary": 0, "n_missing_end": 0, "n_disclosed": 0}
+    expected["disclosure_share"] = None
     assert salary_summary([], "USD") == expected
 
 
 def test_summary_without_salaries():
-    expected = NO_PAY | {"n_with_salary": 0, "n_missing_end": 0, "disclosure_share": 0}
+    expected = NO_PAY | {"n_with_salary": 0, "n_missing_end": 0, "n_disclosed": 0}
+    expected["disclosure_share"] = 0
     assert salary_summary([job()] * 5, "USD") == expected
 
 
 def test_summary_of_one_posting():
-    expected = NO_PAY | {"n_with_salary": 1, "n_missing_end": 0, "disclosure_share": 1}
+    expected = NO_PAY | {"n_with_salary": 1, "n_missing_end": 0, "n_disclosed": 1}
+    expected["disclosure_share"] = 1
     assert salary_summary([job(50_000, 70_000)], "USD") == expected
 
 
@@ -73,6 +76,7 @@ def test_summary_of_hourly_pay_only():
         "p75": 35 * 2080,
         "n_with_salary": 3,
         "n_missing_end": 0,
+        "n_disclosed": 3,
         "disclosure_share": 1,
     }
 
@@ -98,7 +102,7 @@ def test_summary_of_fixture(adzuna_response):
     summary = salary_summary(postings, "INR")
     # 26 of 50 give a salary, but 5 of those have 0 as their minimum.
     assert (summary["n_with_salary"], summary["disclosure_share"]) == (21, 0.52)
-    assert summary["n_missing_end"] == 5
+    assert (summary["n_missing_end"], summary["n_disclosed"]) == (5, 26)
     assert summary["p25"] < summary["median"] < summary["p75"]
 
 

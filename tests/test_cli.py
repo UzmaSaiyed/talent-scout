@@ -10,6 +10,7 @@ from src.graph import build_graph
 from src.state import HiringRequest, Posting
 from src.stats import NO_DOMINANT_EMPLOYER, recency, salary_summary
 from tests.conftest import (
+    DEFAULT_DRAFT,
     FIXTURE_ARGS,
     NOW,
     cache_jobs,
@@ -45,7 +46,7 @@ def test_ask_user_returns_answers_in_order(monkeypatch):
     assert cli.ask_user(["Which discipline?", "Which city?"]) == ["Civil", "Austin"]
 
 
-def test_run_agent_resumes_and_stops_before_brief(monkeypatch, mock_llm):
+def test_run_agent_resumes_and_finishes_the_brief(monkeypatch, mock_llm):
     mock_llm(UNCLEAR, CLEAR)
     answer_with(monkeypatch, "Civil", "All of Texas")
     state = cli.run_agent(build_graph(), "Engineer, Texas")
@@ -53,7 +54,7 @@ def test_run_agent_resumes_and_stops_before_brief(monkeypatch, mock_llm):
     assert state["request"] == CLEAR.request
     assert state["fetch_attempts"] == 3
     assert state["stats"]["demand"]["sample_size"] == 0
-    assert "brief" not in state
+    assert state["brief"]["run_notes"]["answers_given"] == ["Civil", "All of Texas"]
 
 
 def test_main_prints_request_without_asking(monkeypatch, mock_llm, capsys):
@@ -101,8 +102,8 @@ def test_main_prints_search_report(mock_llm, adzuna_response, capsys):
         "- Data Analyst | Rentomojo | salary: 800,000–1,000,000 | salary_is_predicted: False"
     ) in output
     assert output.count("salary_is_predicted:") == 5
-    assert "Problems" not in output
-    assert "Run notes" not in output
+    assert "\nProblems:\n" not in output
+    assert "\nRun notes:\n" not in output
 
 
 def test_main_prints_stats_after_postings(mock_llm, adzuna_response, capsys):
@@ -127,8 +128,28 @@ def test_main_prints_top_skills(mock_llm, adzuna_response, capsys):
     cli.main(["Data Analyst, Bangalore"])
     assert (
         "Top skills (from 44 of 44 postings):\n"
-        "- sql: 44 (100%) | High (44 postings, enough for High; 95% Wilson interval is "
-    ) in capsys.readouterr().out
+        "- sql: 44 (100%) | Medium (44 postings, enough for High; 95% Wilson interval is "
+    ) in (output := capsys.readouterr().out)
+    assert "; capped at Medium)\nNote: descriptions are truncated, so shares are a lower bound.\n" in (
+        output
+    )
+
+
+def test_main_prints_the_brief_and_its_folder(mock_llm, adzuna_response, samples_dir, capsys):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    cli.main(["Civil Engineer, Texas"])
+    output = capsys.readouterr().out
+    folder = samples_dir / "civil-engineer-texas"
+    assert (folder / "brief.md").read_text(encoding="utf-8") in output
+    assert f"Brief saved to {folder}\n" in output
+
+
+def test_print_brief_without_a_saved_file(capsys):
+    cli.print_brief({"brief": DEFAULT_DRAFT.model_dump(), "brief_path": None})
+    output = capsys.readouterr().out
+    assert "# Market brief: Wizard" in output
+    assert "saved to" not in output
 
 
 def test_main_shows_skipped_batches(mock_llm, adzuna_response, capsys):

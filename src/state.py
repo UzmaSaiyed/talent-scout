@@ -109,6 +109,9 @@ class AgentState(TypedDict, total=False):
     clarification_answers: list[str]
     # Number of question rounds completed; stops us from questioning the user forever.
     clarification_rounds: int
+    # Every question and answer of this request, from all rounds, for the brief.
+    questions_asked: list[str]
+    answers_given: list[str]
     # Current search settings; broadening replaces them.
     search_plan: SearchPlan
     # Postings found so far. Each fetch replaces the list, so it must return all of them.
@@ -129,12 +132,15 @@ class AgentState(TypedDict, total=False):
     # posting), with items None if the batch was skipped. Appended, because batches run in
     # parallel. Plain dicts, so checkpoints can store them.
     batch_results: Annotated[list[dict[str, Any]], add]
-    # posting_count, analysed_count, failed_batches and top_skills, counted in Python.
+    # posting_count, analysed_count, failed_batches and top_skills, counted in Python, and
+    # skill_share_caveat, which must be shown with the shares.
     analysis: dict[str, Any]
     # Demand, salary, recency and employer numbers, computed in Python, never by the LLM.
     stats: dict[str, Any]
-    # The finished market brief.
+    # The finished MarketBrief. A plain dict, so checkpoints can store it.
     brief: dict[str, Any]
+    # Folder with brief.json and brief.md; None if they could not be saved.
+    brief_path: str | None
     # What each node did, for tracing a run. `add` appends instead of overwriting.
     run_notes: Annotated[list[str], add]
     # Problems that did not stop the run. Appended, so no error is lost.

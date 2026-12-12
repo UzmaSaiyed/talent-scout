@@ -7,6 +7,8 @@ from src.fetch import clean
 from src.stats import confidence, share_confidence_reason, share_is_consistent
 
 TOP_SKILLS = 15
+# A skill named only in the part Adzuna cuts off is never counted.
+SHARE_CAVEAT = "descriptions are truncated, so shares are a lower bound."
 
 # Other spellings of the same skill, in lowercase. Only true synonyms belong here: "mysql"
 # is not "sql", for example.
@@ -48,6 +50,30 @@ ALIASES = {
     "microsoft azure": "azure",
 }
 
+# Words too general to advertise or search for. The extraction prompt already excludes them;
+# this catches the ones the model returns anyway. Compared after normalise_skill().
+STOPLIST = frozenset(
+    (
+        "ai",
+        "analysis",
+        "analytics",
+        "api",
+        "apis",
+        "artificial intelligence",
+        "communication",
+        "communication skills",
+        "data",
+        "data analysis",
+        "data analytics",
+        "erp",
+        "leadership",
+        "problem solving",
+        "problem-solving",
+        "teamwork",
+        "upi",
+    )
+)
+
 
 def normalise_skill(name: str) -> str:
     """Return one spelling for a skill, so that its variants are counted together."""
@@ -59,25 +85,34 @@ def top_skills(skills_by_posting: list[list[str]], n: int = TOP_SKILLS) -> list[
     """Return the skills named in the most postings, with count, share and confidence.
 
     Takes one list of skills per analysed posting, including empty lists: those postings
-    count towards the share.
+    count towards the share. Words on the STOPLIST are left out, so every later step sees
+    only concrete skills.
     """
     total = len(skills_by_posting)
     counts: Counter[str] = Counter()
     for skills in skills_by_posting:
         # A set, so "Postgres" and "PostgreSQL" in one posting count once.
-        counts.update({normalise_skill(skill) for skill in skills} - {""})
+        counts.update({normalise_skill(skill) for skill in skills} - STOPLIST - {""})
     # Ties are sorted by name, so the result does not depend on the search order.
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     return [describe_skill(skill, count, total) for skill, count in ranked[:n]]
 
 
 def describe_skill(skill: str, count: int, total: int) -> dict[str, Any]:
-    """Return a skill's count, its share of all analysed postings, and the confidence."""
+    """Return a skill's count, its share of all analysed postings, and the confidence.
+
+    The confidence is never High; see SHARE_CAVEAT.
+    """
     share = count / total
+    rating = confidence(total, share_is_consistent(share, total))
+    reason = share_confidence_reason(share, total)
+    # More postings make the share more precise, but do not bring back the missing text.
+    if rating == "High":
+        rating, reason = "Medium", f"{reason}; capped at Medium"
     return {
         "skill": skill,
         "count": count,
         "share": share,
-        "confidence": confidence(total, share_is_consistent(share, total)),
-        "confidence_reason": share_confidence_reason(share, total),
+        "confidence": rating,
+        "confidence_reason": reason,
     }

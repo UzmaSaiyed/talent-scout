@@ -1,7 +1,8 @@
 """Run the agent from the terminal.
 
 Usage: python -m src.cli "Data Analyst, Bangalore" [--verbose]
-Stops before the brief for now, and prints the search, the postings, their skills and statistics.
+Prints the search, the postings, their skills and statistics, and then the brief, which is
+also saved in samples/.
 """
 
 import argparse
@@ -12,12 +13,12 @@ from uuid import uuid4
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
+from src.brief import MarketBrief
 from src.graph import build_graph
+from src.render import to_markdown
 from src.state import AgentState, Posting
 from src.stats import NO_DOMINANT_EMPLOYER
 
-# write_brief is still a stub, so its output would be meaningless.
-STOP_BEFORE = ["write_brief"]
 POSTINGS_SHOWN = 5
 
 
@@ -28,14 +29,13 @@ def ask_user(questions: list[str]) -> list[str]:
 
 
 def run_agent(graph: CompiledStateGraph, raw_request: str) -> AgentState:
-    """Run the graph until the statistics are ready, asking the user when it pauses."""
+    """Run the graph to the end, asking the user when it pauses."""
     # Resuming only works on the same thread, so every call shares this config.
     config = {"configurable": {"thread_id": str(uuid4())}}
     next_input: Any = {"raw_request": raw_request}
     while True:
-        graph.invoke(next_input, config, interrupt_before=STOP_BEFORE)
+        graph.invoke(next_input, config)
         snapshot = graph.get_state(config)
-        # Only clarify creates an interrupt; stopping before write_brief does not.
         if not snapshot.interrupts:
             return snapshot.values
         next_input = Command(resume=ask_user(snapshot.interrupts[0].value))
@@ -118,6 +118,7 @@ def print_skills(analysis: dict[str, Any]) -> None:
     """Print the skills named most often, and how many postings they come from."""
     source = f"from {analysis['analysed_count']} of {analysis['posting_count']} postings"
     print_list(f"Top skills ({source})", [format_skill(item) for item in analysis["top_skills"]])
+    print(f"Note: {analysis['skill_share_caveat']}")
 
 
 def print_stats(stats: dict[str, Any]) -> None:
@@ -144,6 +145,13 @@ def print_stats(stats: dict[str, Any]) -> None:
     )
 
 
+def print_brief(state: AgentState) -> None:
+    """Print the brief and where it was saved."""
+    print(f"\n{to_markdown(MarketBrief.model_validate(state['brief']))}")
+    if state["brief_path"]:
+        print(f"Brief saved to {state['brief_path']}")
+
+
 def print_report(state: AgentState, verbose: bool) -> None:
     """Print what was searched and found."""
     print("\nFinal request:")
@@ -167,6 +175,7 @@ def print_report(state: AgentState, verbose: bool) -> None:
     print_list(f"First {POSTINGS_SHOWN} postings", [format_posting(item) for item in shown])
     print_skills(state["analysis"])
     print_stats(state["stats"])
+    print_brief(state)
 
     # Always shown, because they may explain why few postings were found.
     if state.get("errors"):

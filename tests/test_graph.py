@@ -1,12 +1,16 @@
 import json
+import threading
 from datetime import timedelta
 from itertools import groupby
+from unittest.mock import Mock
 
 import pytest
 from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
+from src import graph as graph_module
 from src.clarity import ClarityCheck
+from src.extract import Extraction
 from src.graph import (
     add_usable,
     analyse,
@@ -163,7 +167,8 @@ def test_too_few_postings_broaden_and_merge(mock_llm, adzuna_response):
     assert any("1 irrelevant, 4 unique" in note for note in notes)
     # Errors appear in the notes as well as in their own list. The second is from the last
     # attempt, in which the model asks for no search.
-    assert len(state["errors"]) == 2 and set(state["errors"]) <= set(notes)
+    assert len([error for error in state["errors"] if "fetch_postings" in error]) == 2
+    assert set(state["errors"]) <= set(notes)
 
 
 @pytest.mark.parametrize("totals", [(90, 20, 50), (20, 90, 50), (20, 50, 90)])
@@ -230,12 +235,11 @@ def test_largest_search_ignores_unknown_counts(counts, expected):
     assert (largest and largest["total_count"]) == expected
 
 
-def test_stats_reach_the_brief(mock_llm, adzuna_response):
+def test_stats_are_computed_from_the_postings(mock_llm, adzuna_response):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]), total=632)
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
     state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
-    stats = state["brief"]["stats"]
-    assert stats == state["stats"]
+    stats = state["stats"]
     assert stats["demand"]["market_total_count"] == 632
     assert stats["demand"]["sample_size"] == 44
     assert stats["salary"]["currency"] == "INR"
@@ -243,6 +247,73 @@ def test_stats_reach_the_brief(mock_llm, adzuna_response):
     # After removing duplicates, every employer in the fixture has one posting.
     assert stats["top_employers"] == "no_dominant_employer"
     assert stats["recency"]["oldest"] == "2026-11-13"
+
+
+def run_on_fixture(mock_llm, adzuna_response, **options):
+    """Run the graph on the 44 fixture postings."""
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]), total=632)
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)], **options)
+    return build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+
+
+def test_brief_has_python_numbers_and_is_saved(mock_llm, adzuna_response, samples_dir):
+    state = run_on_fixture(mock_llm, adzuna_response)
+    brief = state["brief"]
+    assert brief["summary"] == (
+        "We found 44 postings for Data Analyst in Bangalore from the last 30 days. "
+        "It is Competitive."
+    )
+    assert brief["recommendations"] == {
+        "job_title": "Data Analyst",
+        "salary_band": {"min": 612500, "max": 1300000, "currency": "INR", "period": "year"},
+        "top_skills": ["sql", "tableau", "zoho"],
+    }
+    assert brief["hiring_outlook"]["label"] == "Competitive"
+    reason = brief["hiring_outlook"]["reason"]
+    assert reason.startswith("Rivals: 632 postings for 'Data Analyst' in Bangalore, ")
+    assert "23 of 44 postings (52%) give pay" in reason
+    texts = {item["evidence"]: item["text"] for item in brief["insights"]}
+    assert texts["demand"] == (
+        "Adzuna lists 632 postings in the last 30 days; this brief analyses 44 of them."
+    )
+    assert texts["employers"] == (
+        "No employer dominates: none has more than 1 of 44 postings (2%)."
+    )
+    assert brief["run_notes"]["postings_analysed"] == 44
+    assert brief["run_notes"]["served_from_cache"] is True
+    assert brief["run_notes"]["time_window"] == (
+        "last 30 days (postings dated 2026-11-13 to 2026-12-12)"
+    )
+    assert brief["run_notes"]["problems"] == state["errors"] == []
+
+    folder = samples_dir / "data-analyst-bangalore"
+    assert state["brief_path"] == str(folder)
+    assert json.loads((folder / "brief.json").read_text(encoding="utf-8")) == brief
+    assert "# Market brief: Data Analyst" in (folder / "brief.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "draft, problem",
+    [
+        (RuntimeError("down"), "the LLM call failed (RuntimeError); standard text used"),
+        (None, "the LLM gave no answer; standard text used"),
+    ],
+)
+def test_brief_is_written_without_the_llm(mock_llm, adzuna_response, draft, problem):
+    state = run_on_fixture(mock_llm, adzuna_response, draft=draft)
+    assert state["errors"] == [f"write_brief: {problem}"]
+    assert state["brief"]["run_notes"]["problems"] == [problem]
+    assert "INR 612,500 to 1,300,000" in state["brief"]["summary"]
+    assert state["brief_path"]
+
+
+def test_brief_survives_a_failed_save(mock_llm, adzuna_response, monkeypatch):
+    monkeypatch.setattr(graph_module, "save_brief", Mock(side_effect=PermissionError("locked")))
+    state = run_on_fixture(mock_llm, adzuna_response)
+    problem = "the brief could not be saved (PermissionError)"
+    assert state["brief_path"] is None
+    assert state["brief"]["run_notes"]["problems"] == [problem]
+    assert state["errors"] == [f"write_brief: {problem}"]
 
 
 def many_jobs(job, count):
@@ -280,14 +351,55 @@ def test_250_postings_are_analysed_in_10_batches(mock_llm, adzuna_response):
     # Every posting is sent, and only once.
     assert sorted(int(i) for batch in batches for i in batch) == list(range(250))
 
-    analysis = state["brief"]["analysis"]
+    analysis = state["analysis"]
     assert (analysis["posting_count"], analysis["analysed_count"]) == (250, 250)
     assert analysis["failed_batches"] == []
     found = [(item["skill"], item["count"], item["share"]) for item in analysis["top_skills"]]
     assert found == [("excel", 150, 0.6), ("postgresql", 100, 0.4)]
-    assert state["errors"] == []
+    assert state["errors"] == ["write_brief: skills found: 2, fewer than the 3 wanted"]
     # The step after the batches must run once, not once per batch.
     assert visited(state).count("merge_skills") == 1
+
+
+def test_two_batches_run_at_once_and_never_more(mock_llm, monkeypatch, adzuna_response):
+    cache_jobs(FIXTURE_ARGS, many_jobs(adzuna_response["results"][0], 250))
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    lock, running, seen = threading.Lock(), [], []
+    # Each batch waits here for a second one, so this fails if they run one by one.
+    pair = threading.Barrier(2, timeout=5)
+    third_started = threading.Event()
+
+    def extract(main, fallback, postings):
+        with lock:
+            running.append(1)
+            seen.append(len(running))
+            if len(running) > 2:
+                third_started.set()
+        pair.wait()
+        # Give a third batch time to start, if it were allowed to.
+        third_started.wait(timeout=0.2)
+        with lock:
+            running.pop()
+        return Extraction([], [])
+
+    monkeypatch.setattr(graph_module, "extract_batch", extract)
+    build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert len(seen) == 10
+    assert max(seen) == 2
+
+
+def test_every_llm_node_notes_the_fallback(mock_llm, monkeypatch):
+    mock_llm(CLEAR)
+    fake_get_llm = graph_module.get_llm
+
+    def get_llm(notes):
+        notes.append("using fallback model backup-model")
+        return fake_get_llm(notes)
+
+    monkeypatch.setattr(graph_module, "get_llm", get_llm)
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    for node in ("assess_clarity", "plan_search", "fetch_postings", "broaden", "write_brief"):
+        assert f"{node}: using fallback model backup-model" in state["run_notes"]
 
 
 def test_one_failing_batch_is_skipped_and_noted(mock_llm, adzuna_response):
@@ -304,10 +416,11 @@ def test_one_failing_batch_is_skipped_and_noted(mock_llm, adzuna_response):
     assert (analysis["top_skills"][0]["count"], analysis["top_skills"][0]["share"]) == (225, 1.0)
     note = (
         "analyse_batch: batch 2: main model failed (RuntimeError), "
-        "fallback failed (RuntimeError); skipped 25 postings"
+        "using fallback model fake-model, fallback failed (RuntimeError); skipped 25 postings"
     )
     assert note in state["run_notes"]
-    assert state["errors"] == [note]
+    assert state["errors"][0] == note
+    assert state["brief"]["run_notes"]["problems"][0] == note
     assert "merge_skills: 225 of 250 postings analysed, 1 of 10 batches skipped" in (
         state["run_notes"]
     )
@@ -324,6 +437,7 @@ def test_no_postings_make_no_extraction_call(mock_llm):
         "analysed_count": 0,
         "failed_batches": [],
         "top_skills": [],
+        "skill_share_caveat": "descriptions are truncated, so shares are a lower bound.",
     }
 
 
@@ -358,11 +472,13 @@ def test_analyse_batch_notes_a_recovered_failure(monkeypatch):
     failing = skills_llm(lambda posting: 1 / 0)
     monkeypatch.setattr("src.graph.get_models", lambda: (failing, skills_llm()))
     update = analyse_batch({"batch_number": 3, "batch_postings": [POSTING]})
-    item = {"posting_id": "1", "skills": ["SQL"], "seniority": "unspecified"}
+    skills = ["SQL", "Tableau", "Zoho"]
+    item = {"posting_id": "1", "skills": skills, "seniority": "unspecified"}
     assert update == {
         "batch_results": [{"batch_number": 3, "items": [item]}],
         "run_notes": [
-            "analyse_batch: batch 3: main model failed (ZeroDivisionError); then succeeded"
+            "analyse_batch: batch 3: main model failed (ZeroDivisionError), "
+            "using fallback model fake-model; then succeeded"
         ],
     }
 
@@ -471,6 +587,11 @@ def test_vague_answers_twice_continue_with_assumption(mock_llm):
     assert graph.get_state(CONFIG).next == ()
     assert llm.invoke.call_count == 3
     assert state["clarification_rounds"] == 2
+    # Both rounds are in the brief, although the state's own lists hold only the last one.
+    run_notes = state["brief"]["run_notes"]
+    assert run_notes["questions_asked"] == UNCLEAR.questions * 2
+    assert run_notes["answers_given"] == ["not sure", "anywhere"] * 2
+    assert "still unclear after 2 rounds" in run_notes["assumptions"][0]
     assumptions = [note for note in state["run_notes"] if note.startswith("assumption")]
     assert len(assumptions) == 1
     assert "Texas" in assumptions[0]
@@ -485,6 +606,11 @@ def test_second_request_on_same_thread_starts_clean(mock_llm):
     graph.invoke(Command(resume=["Civil", "All"]), CONFIG)
     state = graph.invoke({"raw_request": "Nurse"}, CONFIG)
     assert state["request"] == HiringRequest(role="Nurse")
+    assert visited(state).count("intake") == 1
+    assert state["brief"]["run_notes"]["questions_asked"] == []
+    assert state["brief"]["run_notes"]["answers_given"] == []
+    # One per fetch attempt and three from write_brief, with none left from the first request.
+    assert len(state["errors"]) == 6
     assert state["clarification_rounds"] == 0
     assert state["clarification_answers"] == []
     assert state["fetch_attempts"] == 3

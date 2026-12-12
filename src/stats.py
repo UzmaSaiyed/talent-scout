@@ -143,7 +143,7 @@ def salary_summary(postings: list[Posting], currency: str | None) -> dict[str, A
 
     n_with_salary counts the salaries behind the median. n_missing_end counts the postings
     left out of it because one end of the range is 0 or missing. They still count in
-    disclosure_share, because the employer did give some pay information.
+    n_disclosed and disclosure_share, because the employer did give some pay information.
     """
     midpoints = [normalize_salary(posting, currency) for posting in postings]
     salaries = [salary for salary in midpoints if salary is not None]
@@ -159,6 +159,7 @@ def salary_summary(postings: list[Posting], currency: str | None) -> dict[str, A
         "p75": p75,
         "n_with_salary": len(salaries),
         "n_missing_end": len(missing_end),
+        "n_disclosed": len(disclosed),
         "disclosure_share": len(disclosed) / len(postings) if postings else None,
     }
 

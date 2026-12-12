@@ -1,4 +1,4 @@
-"""Check the API keys in .env with a small Gemini call and one Adzuna call.
+"""Check the API keys in .env with a small call to each Gemini model and one Adzuna call.
 
 Run with: python scripts/check_keys.py
 Also saves the Adzuna response as a fixture so tests never need the real API.
@@ -18,6 +18,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_PATH = ROOT / "tests" / "fixtures" / "adzuna_in_data_analyst.json"
 ADZUNA_URL = "https://api.adzuna.com/v1/api/jobs/in/search/1"
+MODEL_NAMES = ("LLM_MODEL", "LLM_FALLBACK_MODEL")
 SECRET_NAMES = ("ADZUNA_APP_ID", "ADZUNA_APP_KEY", "GOOGLE_API_KEY")
 ADZUNA_TIMEOUT_SECONDS = 30
 GEMINI_TIMEOUT_SECONDS = 60
@@ -110,21 +111,22 @@ def save_fixture(data: dict, path: Path, secrets: list[str]) -> int:
 
 
 def main() -> int:
-    """Run both checks and return the process exit code."""
+    """Run all the checks and return the process exit code."""
     load_dotenv(ROOT / ".env")
     secrets = [os.getenv(name, "").strip() for name in SECRET_NAMES]
     failed = False
 
     # Each check has its own handler so one bad key does not hide the other result.
     # Errors are redacted because httpx puts the full URL, keys included, in them.
-    try:
-        model = require_env("LLM_MODEL")
-        print(f"Gemini: using model {model}")
-        check_gemini(model)
-        print("Gemini: OK")
-    except Exception as error:
-        failed = True
-        print(f"Gemini: ERROR - {redact(str(error) or repr(error), secrets)}")
+    for name in MODEL_NAMES:
+        try:
+            model = require_env(name)
+            print(f"Gemini: using {name} {model}")
+            check_gemini(model)
+            print(f"Gemini: {name} OK")
+        except Exception as error:
+            failed = True
+            print(f"Gemini: {name} ERROR - {redact(str(error) or repr(error), secrets)}")
 
     if FIXTURE_PATH.exists():
         print(f"Adzuna: SKIPPED ({FIXTURE_PATH.name} already exists)")

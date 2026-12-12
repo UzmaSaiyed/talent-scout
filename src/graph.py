@@ -1,4 +1,4 @@
-"""The agent graph. write_brief is still a stub.
+"""The agent graph, from the hiring request to the saved brief.
 
 Print the diagram with: python -m src.graph
 """
@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Overwrite, Send, interrupt
 
+from src.brief import MarketBrief, brief_messages, build_brief
 from src.clarity import ClarityCheck, build_messages, merge_requests
 from src.extract import extract_batch
 from src.fetch import dedupe, filter_recent, filter_relevant, parse_postings, run_searches
@@ -25,7 +26,8 @@ from src.planning import (
     plan_messages,
     widen_plan,
 )
-from src.skills import top_skills
+from src.render import save_brief
+from src.skills import SHARE_CAVEAT, top_skills
 from src.state import AgentState, HiringRequest, Posting, SearchPlan, SkillBatch
 from src.stats import (
     COUNTRY_CURRENCY,
@@ -45,6 +47,8 @@ MAX_FETCH_ATTEMPTS = 3
 MAX_CLARIFICATION_ROUNDS = 2
 # Postings per extraction call. Small enough for the model to cover every one of them.
 BATCH_SIZE = 25
+# Tasks run at the same time. All batches at once would hit Gemini's per-minute limit.
+MAX_CONCURRENCY = 2
 
 
 def utc_now() -> datetime:
@@ -61,22 +65,29 @@ def intake(state: AgentState) -> AgentState:
         "clarification_questions": [],
         "clarification_answers": [],
         "clarification_rounds": 0,
+        "questions_asked": [],
+        "answers_given": [],
         "postings": [],
         "raw_posting_count": 0,
         "market_total_count": None,
         "tool_calls": [],
         "fetch_attempts": 0,
-        "run_notes": ["intake: request received"],
+        # These only ever grow, so without Overwrite the second brief would also report the
+        # first request's assumptions and problems.
+        "run_notes": Overwrite(["intake: request received"]),
+        "errors": Overwrite([]),
     }
 
 
 def assess_clarity(state: AgentState) -> AgentState:
     """Ask the LLM whether the request is clear, and collect the details given."""
-    llm = get_llm().with_structured_output(ClarityCheck)
+    llm_notes: list[str] = []
+    llm = get_llm(llm_notes).with_structured_output(ClarityCheck)
     check = llm.invoke(build_messages(state))
     request = merge_requests(state["request"], check.request)
     reasons = "; ".join(check.reasons)
-    notes = [f"assess_clarity: is_clear={check.is_clear} ({reasons})"]
+    notes = [f"assess_clarity: {note}" for note in llm_notes]
+    notes.append(f"assess_clarity: is_clear={check.is_clear} ({reasons})")
     # Recorded here because routing functions cannot change the state.
     if not check.is_clear and state["clarification_rounds"] >= MAX_CLARIFICATION_ROUNDS:
         details = request.model_dump_json(exclude_none=True)
@@ -101,6 +112,9 @@ def clarify(state: AgentState) -> AgentState:
     return {
         "clarification_answers": answers,
         "clarification_rounds": rounds,
+        # Kept for the brief, because the next check replaces the questions and answers.
+        "questions_asked": state["questions_asked"] + state["clarification_questions"],
+        "answers_given": state["answers_given"] + answers,
         "run_notes": [f"clarify: round {rounds} answers: {answers}"],
     }
 
@@ -108,11 +122,16 @@ def clarify(state: AgentState) -> AgentState:
 def plan_search(state: AgentState) -> AgentState:
     """Ask the LLM for title variants and a place, and build the search plan."""
     request = state["request"]
-    llm = get_llm().with_structured_output(PlanDraft)
+    llm_notes: list[str] = []
+    llm = get_llm(llm_notes).with_structured_output(PlanDraft)
     plan, assumptions = build_plan(request, llm.invoke(plan_messages(request)))
     return {
         "search_plan": plan,
-        "run_notes": [f"plan_search: {plan.model_dump_json()}", *assumptions],
+        "run_notes": [
+            *(f"plan_search: {note}" for note in llm_notes),
+            f"plan_search: {plan.model_dump_json()}",
+            *assumptions,
+        ],
     }
 
 
@@ -149,8 +168,11 @@ def fetch_postings(state: AgentState) -> AgentState:
     """Run the plan's searches and add the usable postings to the state."""
     attempts = state["fetch_attempts"] + 1
     # Counts the same postings as route_after_fetch, so both agree on what is enough.
+    llm_notes: list[str] = []
     results = run_searches(
-        get_llm(), state["search_plan"], lambda raw_jobs: len(add_usable(state, raw_jobs)[0])
+        get_llm(llm_notes),
+        state["search_plan"],
+        lambda raw_jobs: len(add_usable(state, raw_jobs)[0]),
     )
     postings, summary = add_usable(state, results.raw_jobs)
 
@@ -160,6 +182,7 @@ def fetch_postings(state: AgentState) -> AgentState:
 
     run_api_calls = sum(call["used_api"] for call in tool_calls)
     notes = [
+        *llm_notes,
         *results.notes,
         f"attempt {attempts}: {summary}",
         f"API calls: {results.api_calls} in attempt {attempts}, {run_api_calls} in this run "
@@ -180,9 +203,9 @@ def broaden(state: AgentState) -> AgentState:
     """Widen the search plan: more titles, a larger area and older postings."""
     plan = state["search_plan"]
     count = len(state["postings"])
-    notes, errors = [], []
+    notes, errors, llm_notes = [], [], []
     try:
-        llm = get_llm().with_structured_output(BroadenDraft)
+        llm = get_llm(llm_notes).with_structured_output(BroadenDraft)
         draft = llm.invoke(broaden_messages(plan, count))
     # The postings found so far are still useful, so widen without the LLM instead of
     # ending the run.
@@ -191,6 +214,8 @@ def broaden(state: AgentState) -> AgentState:
         errors.append(f"broaden: the LLM call failed ({type(error).__name__})")
         notes.append(f"{errors[0]}; searching the whole country")
     wider = widen_plan(plan, draft)
+    # What went wrong with the models comes before what was done about it.
+    notes = [f"broaden: {note}" for note in llm_notes] + notes
     notes.append(
         f"broaden: only {count} of {plan.target_count} postings, "
         f"widened to {wider.model_dump_json()}"
@@ -227,9 +252,9 @@ def analyse_batch(batch: SkillBatch) -> AgentState:
     result = extract_batch(*get_models(), postings)
     items = None if result.items is None else [item.model_dump() for item in result.items]
     update: AgentState = {"batch_results": [{"batch_number": number, "items": items}]}
-    if result.failures:
+    if result.notes:
         outcome = f"skipped {len(postings)} postings" if items is None else "then succeeded"
-        note = f"analyse_batch: batch {number}: {', '.join(result.failures)}; {outcome}"
+        note = f"analyse_batch: batch {number}: {', '.join(result.notes)}; {outcome}"
         update["run_notes"] = [note]
         if items is None:
             update["errors"] = [note]
@@ -247,6 +272,7 @@ def merge_skills(state: AgentState) -> AgentState:
         "analysed_count": len(items),
         "failed_batches": failed,
         "top_skills": top_skills([item["skills"] for item in items]),
+        "skill_share_caveat": SHARE_CAVEAT,
     }
     note = (
         f"merge_skills: {len(items)} of {len(state['postings'])} postings analysed, "
@@ -291,14 +317,33 @@ def compute_stats(state: AgentState) -> AgentState:
 
 
 def write_brief(state: AgentState) -> AgentState:
-    """Stub: wrap the analysis and stats in a placeholder brief."""
+    """Let the LLM word the brief, put Python's numbers in, and save it."""
+    llm_notes: list[str] = []
+    problems: list[str] = []
+    draft = None
+    try:
+        llm = get_llm(llm_notes).with_structured_output(MarketBrief)
+        draft = llm.invoke(brief_messages(state))
+        if draft is None:
+            problems.append("the LLM gave no answer; standard text used")
+    # The numbers are ready, so a brief in standard wording is better than none.
+    except Exception as error:
+        problems.append(f"the LLM call failed ({type(error).__name__}); standard text used")
+    brief, problems = build_brief(state, draft, problems)
+
+    folder = None
+    try:
+        folder = save_brief(brief, state["request"])
+    # The brief is still in the state, so the caller can show it.
+    except OSError as error:
+        problems.append(f"the brief could not be saved ({type(error).__name__})")
+        brief.run_notes.problems.append(problems[-1])
+    notes = llm_notes + problems + ([f"saved to {folder}"] if folder else [])
     return {
-        "brief": {
-            "summary": "stub brief",
-            "analysis": state["analysis"],
-            "stats": state["stats"],
-        },
-        "run_notes": ["write_brief: stub brief"],
+        "brief": brief.model_dump(),
+        "brief_path": str(folder) if folder else None,
+        "run_notes": [f"write_brief: {note}" for note in notes],
+        "errors": [f"write_brief: {problem}" for problem in problems],
     }
 
 
@@ -357,7 +402,9 @@ def build_graph() -> CompiledStateGraph:
     serializer = JsonPlusSerializer(
         allowed_msgpack_modules=[HiringRequest, SearchPlan, Posting]
     )
-    return graph.compile(checkpointer=MemorySaver(serde=serializer))
+    compiled = graph.compile(checkpointer=MemorySaver(serde=serializer))
+    # Set here, so that no caller can forget the limit.
+    return compiled.with_config(max_concurrency=MAX_CONCURRENCY)
 
 
 def print_mermaid() -> None:

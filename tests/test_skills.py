@@ -1,6 +1,6 @@
 import pytest
 
-from src.skills import ALIASES, normalise_skill, top_skills
+from src.skills import ALIASES, STOPLIST, normalise_skill, top_skills
 from src.stats import share_confidence_reason
 
 
@@ -42,20 +42,39 @@ def test_top_skills_keeps_fifteen_and_sorts_ties_by_name():
 
 
 @pytest.mark.parametrize(
-    "count, total, expected",
+    "count, total, expected, capped",
     [
-        (5, 9, "Low"),
-        (10, 20, "Medium"),
-        (15, 30, "Medium"),  # enough postings, but the half-width is 17 points
-        (3, 30, "High"),  # half-width of 11 points
-        (30, 30, "High"),
-        (50, 100, "High"),
+        (5, 9, "Low", False),
+        (9, 9, "Low", False),
+        (10, 20, "Medium", False),
+        (15, 30, "Medium", False),  # enough postings, but the half-width is 17 points
+        (3, 30, "Medium", True),  # half-width of 11 points
+        (30, 30, "Medium", True),
+        (50, 100, "Medium", True),
     ],
 )
-def test_share_confidence_uses_the_wilson_interval(count, total, expected):
+def test_share_confidence_is_capped_at_medium(count, total, expected, capped):
     item = top_skills([["SQL"]] * count + [[]] * (total - count))[0]
     assert item["confidence"] == expected
-    assert item["confidence_reason"] == share_confidence_reason(count / total, total)
+    reason = share_confidence_reason(count / total, total)
+    assert item["confidence_reason"] == reason + ("; capped at Medium" if capped else "")
+
+
+def test_top_skills_leaves_out_generic_words():
+    generic = ["AI", "api", "Data", "Analytics", "ERP", "UPI", " Communication "]
+    result = top_skills([[*generic, "SQL"], generic])
+    # The second posting names nothing concrete, but still counts towards the share.
+    assert [(item["skill"], item["share"]) for item in result] == [("sql", 0.5)]
+
+
+def test_generic_words_do_not_use_up_places():
+    names = [f"skill {number:02}" for number in range(15)]
+    assert len(top_skills([["ai", "api", *names]])) == 15
+
+
+def test_stoplist_matches_normalised_names():
+    # An entry that normalise_skill() changes would never match anything.
+    assert all(normalise_skill(word) == word for word in STOPLIST)
 
 
 @pytest.mark.parametrize("skills", [[], [[], []]])

@@ -16,6 +16,7 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("ADZUNA_APP_KEY", "fake-key")
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-google")
     monkeypatch.setenv("LLM_MODEL", "fake-model")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "fake-backup")
     monkeypatch.setattr(check_keys, "load_dotenv", Mock())
     monkeypatch.setattr(check_keys, "FIXTURE_PATH", tmp_path / "out.json")
     monkeypatch.setattr(check_keys, "ChatGoogleGenerativeAI", Mock())
@@ -140,7 +141,9 @@ def test_save_fixture_keeps_existing_file_when_empty(tmp_path):
 def test_main_success(capsys):
     assert check_keys.main() == 0
     assert capsys.readouterr().out == (
-        "Gemini: using model fake-model\nGemini: OK\nAdzuna: OK (1 postings saved)\n"
+        "Gemini: using LLM_MODEL fake-model\nGemini: LLM_MODEL OK\n"
+        "Gemini: using LLM_FALLBACK_MODEL fake-backup\nGemini: LLM_FALLBACK_MODEL OK\n"
+        "Adzuna: OK (1 postings saved)\n"
     )
     assert check_keys.FIXTURE_PATH.exists()
 
@@ -150,7 +153,7 @@ def test_main_reports_both_errors_without_secrets(monkeypatch, capsys):
     mock_adzuna(monkeypatch, 401, {})
     assert check_keys.main() == 1
     out = capsys.readouterr().out
-    assert "Gemini: ERROR" in out and "Adzuna: ERROR" in out and "401" in out
+    assert "Gemini: LLM_MODEL ERROR" in out and "Adzuna: ERROR" in out and "401" in out
     assert not any(secret in out for secret in ("fake-id", "fake-key", "fake-google"))
     assert not check_keys.FIXTURE_PATH.exists()
 
@@ -173,3 +176,12 @@ def test_main_still_fails_when_gemini_fails_and_adzuna_is_skipped():
     check_keys.FIXTURE_PATH.write_text("saved earlier")
     check_keys.ChatGoogleGenerativeAI.return_value.invoke.side_effect = ValueError("down")
     assert check_keys.main() == 1
+
+
+def test_main_reports_an_invalid_fallback_model(capsys):
+    invoke = check_keys.ChatGoogleGenerativeAI.return_value.invoke
+    invoke.side_effect = ["OK", ValueError("404 model not found")]
+    assert check_keys.main() == 1
+    out = capsys.readouterr().out
+    assert "Gemini: LLM_MODEL OK" in out
+    assert "Gemini: LLM_FALLBACK_MODEL ERROR - 404 model not found" in out

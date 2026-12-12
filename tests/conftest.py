@@ -8,6 +8,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from src import tools
+from src.brief import HiringOutlook, Insight, MarketBrief, Recommendations, SalaryBand
 from src.clarity import ClarityCheck
 from src.extract import BatchSkills, PostingSkills
 from src.planning import BroadenDraft, PlanDraft
@@ -22,6 +23,40 @@ DEFAULT_PLAN = PlanDraft(
     title_variants=["data analyst", "bi analyst"], where="Bangalore", country="in"
 )
 DEFAULT_BROADER = BroadenDraft(extra_titles=["reporting analyst"], where="Karnataka")
+
+# The texts are valid, but every number, tag and label is wrong, so that a test notices if
+# one of them reaches the brief.
+DEFAULT_DRAFT = MarketBrief(
+    summary="We found {sample_size} for {role} in {place} from {window}. It is {outlook}.",
+    insights=[
+        Insight(text=f"LLM: {text}.", confidence="High", n_postings=999, evidence=name)
+        for name, text in {
+            "salary": "{salary_median} from {salary_base}",
+            "demand": "demand",
+            "disclosure": "{disclosure}",
+            "recency": "{recent_postings} in {recent_window}",
+            "employers": "{top_employer}",
+            "skills": "{skill_1}",
+        }.items()
+    ],
+    recommendations=Recommendations(
+        job_title="Wizard",
+        salary_band=SalaryBand(min=1, max=2, currency="XXX", period="hour"),
+        top_skills=["cobol"],
+    ),
+    hiring_outlook=HiringOutlook(
+        label="Hard to fill",
+        reason="Rivals: {market_total}, {recent_postings} in {recent_window}, {pay_evidence}.",
+    ),
+)
+
+
+@pytest.fixture(autouse=True)
+def samples_dir(monkeypatch, tmp_path):
+    """Save briefs in a temporary folder instead of the repo."""
+    folder = tmp_path / "samples"
+    monkeypatch.setattr("src.render.SAMPLES_DIR", folder)
+    return folder
 
 
 @pytest.fixture(autouse=True)
@@ -80,7 +115,8 @@ def tool_llm(*replies):
 
 def name_sql(posting):
     """Return the skills of a posting in the prompt: the same for every one."""
-    return ["SQL"]
+    # Three, because fewer are reported as a problem in the brief.
+    return ["SQL", "Tableau", "Zoho"]
 
 
 def skills_llm(skills=name_sql):
@@ -98,7 +134,7 @@ def skills_llm(skills=name_sql):
         ]
         return BatchSkills(postings=items)
 
-    llm = Mock()
+    llm = Mock(model="fake-model")
     llm.with_structured_output.return_value.invoke.side_effect = answer
     return llm
 
@@ -111,17 +147,27 @@ def mock_llm(monkeypatch):
     made. extractor stands for both the main and the fallback model.
     """
 
-    def install(*checks, plan=DEFAULT_PLAN, broader=DEFAULT_BROADER, searches=(), extractor=None):
+    def install(
+        *checks,
+        plan=DEFAULT_PLAN,
+        broader=DEFAULT_BROADER,
+        searches=(),
+        extractor=None,
+        draft=DEFAULT_DRAFT,
+    ):
         clarity = Mock()
         clarity.invoke.side_effect = list(checks)
         by_schema = {ClarityCheck: clarity, PlanDraft: Mock(), BroadenDraft: Mock()}
+        by_schema[MarketBrief] = Mock()
         by_schema[PlanDraft].invoke.side_effect = lambda _: plan
         # An exception here stands for a failing LLM call.
         failed = isinstance(broader, Exception)
         by_schema[BroadenDraft].invoke.side_effect = broader if failed else lambda _: broader
+        failed = isinstance(draft, Exception)
+        by_schema[MarketBrief].invoke.side_effect = draft if failed else lambda _: draft
         llm = tool_llm(*searches)
         llm.with_structured_output.side_effect = by_schema.__getitem__
-        monkeypatch.setattr("src.graph.get_llm", lambda: llm)
+        monkeypatch.setattr("src.graph.get_llm", lambda notes: llm)
         models = (extractor or skills_llm(),) * 2
         monkeypatch.setattr("src.graph.get_models", lambda: models)
         return clarity

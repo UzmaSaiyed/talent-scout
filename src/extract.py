@@ -9,6 +9,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, ValidationError
 
+from src.llm import describe_error
 from src.state import Posting
 
 # The model answered, but not in the form we asked for. Telling it what was wrong can help.
@@ -18,9 +19,12 @@ EXTRACT_PROMPT = """\
 You read job postings and list the skills each one names. The postings are a JSON list.
 
 - Return exactly one entry per posting, with its posting_id copied unchanged.
-- skills: only skills, tools, technologies and methods explicitly named in the title or
-  description. Do not guess what the job probably needs: if the text does not name it,
-  leave it out. Use an empty list if no skill is named.
+- skills: only concrete tools, languages, platforms and methods, e.g. SQL, Power BI, Python,
+  Excel, Tableau or statistics, that are explicitly named in the title or description.
+  Do not guess what the job probably needs: if the text does not name it, leave it out. Use
+  an empty list if no skill is named.
+- Leave out generic words that name no specific tool or method, such as "AI", "API", "data",
+  "analytics", "ERP", "UPI" or "communication". A named product is fine, e.g. "SAP".
 - Write each skill as a short name, e.g. "SQL" or "Power BI", without words such as
   "strong" or "experience in". List two skills as two entries.
 - Descriptions are truncated by the job site and may stop mid-sentence. Never fill in what
@@ -30,7 +34,8 @@ You read job postings and list the skills each one names. The postings are a JSO
 
 Example
 Posting: {"posting_id": "7", "title": "Senior Data Analyst", "description": "Build \
-dashboards in Power BI and write SQL. You will also work with Pyt…"}
+dashboards in Power BI and write SQL. Strong communication and data analytics skills. You \
+will also work with Pyt…"}
 skills: ["Power BI", "SQL"]
 seniority: "senior"
 """
@@ -57,8 +62,8 @@ class Extraction:
     """The outcome for one batch. items is None if every attempt failed."""
 
     items: list[PostingSkills] | None
-    # One entry per failed attempt, for the run notes.
-    failures: list[str]
+    # Failed attempts and the switch to the fallback model, for the run notes.
+    notes: list[str]
 
 
 def extract_messages(postings: list[Posting]) -> list[BaseMessage]:
@@ -107,19 +112,21 @@ def extract_batch(
 ) -> Extraction:
     """Extract one batch: main model, one retry if its answer is invalid, then the fallback."""
     messages = extract_messages(postings)
-    failures: list[str] = []
+    notes: list[str] = []
     last_error: Exception | None = None
     for name, model in (("main model", main), ("main model retry", main), ("fallback", fallback)):
-        # The client has already retried a failed call, so only an invalid answer is worth
-        # sending back to the same model.
+        # The model has already retried a failed call itself, so only an invalid answer is
+        # worth sending back to it.
         if name == "main model retry" and not isinstance(last_error, INVALID_OUTPUT):
             continue
+        if name == "fallback":
+            notes.append(f"using fallback model {fallback.model}")
         try:
-            return Extraction(ask(model, messages, postings), failures)
+            return Extraction(ask(model, messages, postings), notes)
         # One batch must not end the run, whatever went wrong with it.
         except Exception as error:
             last_error = error
-            failures.append(f"{name} failed ({type(error).__name__})")
+            notes.append(f"{name} failed ({describe_error(error)})")
             if isinstance(error, INVALID_OUTPUT):
                 messages = [*extract_messages(postings), retry_message(error)]
-    return Extraction(None, failures)
+    return Extraction(None, notes)

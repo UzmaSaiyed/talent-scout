@@ -2,6 +2,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from google.genai.errors import ServerError
 from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import PydanticOutputParser
 
@@ -36,7 +37,7 @@ def answer(*ids):
 
 def model(*replies):
     """Return a model that gives these answers, or raises these errors, in order."""
-    llm = Mock()
+    llm = Mock(model="backup-model")
     llm.with_structured_output.return_value.invoke.side_effect = replies
     return llm
 
@@ -60,6 +61,8 @@ def test_messages_hold_the_rules_and_the_postings():
     assert "explicitly named" in system.content
     assert "Do not guess" in system.content
     assert "truncated" in system.content
+    assert "only concrete tools, languages, platforms and methods" in system.content
+    assert 'such as "AI", "API", "data"' in system.content
     assert json.loads(human.content)[0] == {
         "posting_id": "1",
         "title": "Analyst 1",
@@ -96,7 +99,7 @@ def test_valid_first_answer_needs_one_call():
     main, fallback = model(answer("1", "2")), model()
     result = extract_batch(main, fallback, POSTINGS)
     assert result.items == answer("1", "2").postings
-    assert result.failures == []
+    assert result.notes == []
     assert len(prompts(main)) == 1 and prompts(fallback) == []
 
 
@@ -107,7 +110,7 @@ def test_invalid_answer_is_retried_with_the_error(first, shown):
     main, fallback = model(first, answer("1", "2")), model()
     result = extract_batch(main, fallback, POSTINGS)
     assert result.items == answer("1", "2").postings
-    assert result.failures == ["main model failed (OutputParserException)"]
+    assert result.notes == ["main model failed (OutputParserException)"]
     first_prompt, retry_prompt = prompts(main)
     assert retry_prompt[:-1] == first_prompt
     assert shown in retry_prompt[-1].content
@@ -118,7 +121,7 @@ def test_fallback_is_used_after_two_invalid_answers():
     main, fallback = model(answer("1"), answer("2")), model(answer("1", "2"))
     result = extract_batch(main, fallback, POSTINGS)
     assert result.items == answer("1", "2").postings
-    assert len(result.failures) == 2
+    assert result.notes[2:] == ["using fallback model backup-model"]
     assert "missing posting_ids: ['1']" in prompts(fallback)[0][-1].content
     # Only the latest error is sent.
     assert len(prompts(fallback)[0]) == 3
@@ -128,7 +131,10 @@ def test_failed_call_goes_straight_to_the_fallback():
     main, fallback = model(TimeoutError()), model(answer("1", "2"))
     result = extract_batch(main, fallback, POSTINGS)
     assert result.items
-    assert result.failures == ["main model failed (TimeoutError)"]
+    assert result.notes == [
+        "main model failed (TimeoutError)",
+        "using fallback model backup-model",
+    ]
     assert prompts(fallback) == [extract_messages(POSTINGS)]
 
 
@@ -137,8 +143,15 @@ def test_batch_without_any_valid_answer_returns_no_items():
         model(answer("1"), answer("1")), model(RuntimeError("down")), POSTINGS
     )
     assert result.items is None
-    assert result.failures == [
+    assert result.notes == [
         "main model failed (OutputParserException)",
         "main model retry failed (OutputParserException)",
+        "using fallback model backup-model",
         "fallback failed (RuntimeError)",
     ]
+
+
+def test_notes_hold_googles_own_message():
+    error = ServerError(503, {"error": {"message": "The model is overloaded."}})
+    result = extract_batch(model(error), model(answer("1", "2")), POSTINGS)
+    assert result.notes[0] == "main model failed (ServerError: 503 The model is overloaded.)"
