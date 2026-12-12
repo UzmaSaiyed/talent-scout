@@ -17,8 +17,18 @@ Missing seniority, remote preference or currency does not make a request unclear
 If it is unclear, ask 1 to 3 short questions about only what is missing. If it is clear,
 ask none. Always give your reasons.
 
+Judge every answer the user gave. An answer is vague if it does not settle its question,
+e.g. "texas city", "any", "not sure" or no answer. While an answer is vague:
+- the request is still unclear
+- ask one sharper follow-up for that question, and nothing else about it. Offer 2 to 4
+  concrete options to pick from, and do not repeat the earlier question
+- do not put the vague words in "request"; keep the detail already known
+Choosing the whole region by name, e.g. "all of Texas", is a specific answer, not a vague one.
+
 In "request", fill in only details the user gave, including in their answers. Leave
-everything else null. Never guess.
+everything else null. Never guess. The one exception is "country": infer its two-letter
+ISO code from the location, e.g. "us", "in" or "gb". Leave it null if there is no location
+or the country is uncertain.
 
 Example 1
 Request: Engineer, Texas
@@ -26,14 +36,25 @@ is_clear: false
 questions: ["Which engineering discipline, e.g. software, mechanical or civil?",
 "Should we search all of Texas or a specific city?"]
 reasons: ["'Engineer' covers many disciplines", "Texas could mean the whole state or one city"]
-request: {"role": "Engineer", "location": "Texas"}
+request: {"role": "Engineer", "location": "Texas", "country": "us"}
 
 Example 2
 Request: Data Analyst, Bangalore
 is_clear: true
 questions: []
 reasons: ["Specific role and a single city"]
-request: {"role": "Data Analyst", "location": "Bangalore"}
+request: {"role": "Data Analyst", "location": "Bangalore", "country": "in"}
+
+Example 3
+Request: Engineer, Texas
+Question: Which engineering discipline, e.g. software, mechanical or civil?
+Answer: Civil
+Question: Should we search all of Texas or a specific city?
+Answer: texas city
+is_clear: false
+questions: ["Which city: Houston, Dallas, Austin, or all of Texas?"]
+reasons: ["'texas city' does not say which city"]
+request: {"role": "Civil Engineer", "location": "Texas", "country": "us"}
 """
 
 
@@ -47,7 +68,9 @@ class ClarityCheck(BaseModel):
         description="1 to 3 questions for the user if unclear, otherwise empty",
     )
     reasons: list[str] = Field(description="Why the request is or is not clear")
-    request: HiringRequest = Field(description="Only the details the user gave")
+    request: HiringRequest = Field(
+        description="Only the details the user gave, plus the country inferred from them"
+    )
 
     @model_validator(mode="after")
     def require_question_if_unclear(self) -> "ClarityCheck":

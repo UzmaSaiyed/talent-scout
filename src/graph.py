@@ -1,4 +1,4 @@
-"""The agent graph. Nodes from plan_search onward are still stubs.
+"""The agent graph. analyse and write_brief are still stubs.
 
 Print the diagram with: python -m src.graph
 """
@@ -12,7 +12,16 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import interrupt
 
 from src.clarity import ClarityCheck, build_messages, merge_requests
+from src.fetch import dedupe, filter_relevant, parse_postings, run_searches
 from src.llm import get_llm
+from src.planning import (
+    BroadenDraft,
+    PlanDraft,
+    broaden_messages,
+    build_plan,
+    plan_messages,
+    widen_plan,
+)
 from src.state import AgentState, HiringRequest, Posting, SearchPlan
 
 # One normal fetch plus one broader one, to limit API use and waiting time.
@@ -30,6 +39,7 @@ def intake(state: AgentState) -> AgentState:
         "clarification_questions": [],
         "clarification_answers": [],
         "clarification_rounds": 0,
+        "postings": [],
         "fetch_attempts": 0,
         "run_notes": ["intake: request received"],
     }
@@ -71,29 +81,61 @@ def clarify(state: AgentState) -> AgentState:
 
 
 def plan_search(state: AgentState) -> AgentState:
-    """Stub: build a minimal plan from the request."""
+    """Ask the LLM for title variants and a place, and build the search plan."""
     request = state["request"]
-    plan = SearchPlan(
-        title_variants=[request.role or "stub role"],
-        country="in",
-        where=request.location,
-    )
-    return {"search_plan": plan, "run_notes": ["plan_search: stub plan created"]}
+    llm = get_llm().with_structured_output(PlanDraft)
+    plan, assumptions = build_plan(request, llm.invoke(plan_messages(request)))
+    return {
+        "search_plan": plan,
+        "run_notes": [f"plan_search: {plan.model_dump_json()}", *assumptions],
+    }
 
 
 def fetch_postings(state: AgentState) -> AgentState:
-    """Stub: find nothing, which also exercises the broaden loop."""
+    """Run the plan's searches and add the relevant, unique postings to the state."""
+    plan = state["search_plan"]
     attempts = state["fetch_attempts"] + 1
+    results = run_searches(get_llm(), plan)
+    parsed, malformed = parse_postings(results.raw_jobs)
+
+    role = state["request"].role
+    titles = plan.title_variants + ([role] if role else [])
+    relevant = filter_relevant(parsed, titles)
+    # Postings from an earlier attempt are kept, because this list replaces the old one.
+    postings = dedupe(state["postings"] + relevant)
+
+    summary = (
+        f"attempt {attempts}: {len(results.raw_jobs)} results, {malformed} malformed, "
+        f"{len(parsed) - len(relevant)} irrelevant, {len(postings)} unique postings in total"
+    )
     return {
-        "postings": [],
+        "postings": postings,
         "fetch_attempts": attempts,
-        "run_notes": [f"fetch_postings: attempt {attempts}, 0 postings"],
+        "run_notes": [f"fetch_postings: {note}" for note in [*results.notes, summary]],
+        "errors": [f"fetch_postings: {error}" for error in results.errors],
     }
 
 
 def broaden(state: AgentState) -> AgentState:
-    """Stub: the real node will loosen the search plan."""
-    return {"run_notes": ["broaden: plan unchanged (stub)"]}
+    """Widen the search plan: more titles, a larger area and older postings."""
+    plan = state["search_plan"]
+    count = len(state["postings"])
+    notes, errors = [], []
+    try:
+        llm = get_llm().with_structured_output(BroadenDraft)
+        draft = llm.invoke(broaden_messages(plan, count))
+    # The postings found so far are still useful, so widen without the LLM instead of
+    # ending the run.
+    except Exception as error:
+        draft = None
+        errors.append(f"broaden: the LLM call failed ({type(error).__name__})")
+        notes.append(f"{errors[0]}; searching the whole country")
+    wider = widen_plan(plan, draft)
+    notes.append(
+        f"broaden: only {count} of {plan.target_count} postings, "
+        f"widened to {wider.model_dump_json()}"
+    )
+    return {"search_plan": wider, "run_notes": notes, "errors": errors}
 
 
 def analyse(state: AgentState) -> AgentState:

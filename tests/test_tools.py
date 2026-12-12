@@ -1,0 +1,188 @@
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from src import tools
+from tests.conftest import FIXTURE_ARGS
+
+SECRETS = ("fake-id", "fake-key")
+
+
+@pytest.fixture
+def online(monkeypatch):
+    """Turn offline mode off, with fake keys and canned HTTP results."""
+    monkeypatch.setenv("ADZUNA_OFFLINE", "0")
+    monkeypatch.setenv("ADZUNA_APP_ID", "fake-id")
+    monkeypatch.setenv("ADZUNA_APP_KEY", "fake-key")
+
+    def install(*outcomes):
+        remaining = iter(outcomes)
+
+        def fake_get(url, params, **kwargs):
+            outcome = next(remaining)
+            if isinstance(outcome, Exception):
+                raise outcome
+            status, body = outcome
+            request = httpx.Request("GET", url, params=params)
+            return httpx.Response(status, json=body, request=request)
+
+        get = Mock(side_effect=fake_get)
+        monkeypatch.setattr(tools.httpx, "get", get)
+        return get
+
+    return install
+
+
+def search(**changes):
+    """Call the tool the way the graph does, and return its message."""
+    call = {"name": "search_jobs", "args": FIXTURE_ARGS | changes, "id": "1", "type": "tool_call"}
+    return tools.search_jobs.invoke(call)
+
+
+def test_request_sent_to_adzuna(online, adzuna_response):
+    get = online((200, adzuna_response))
+    message = search(page=2)
+    assert message.content == "50 postings on page 2 of 632 matches (API)"
+    assert get.call_args.args[0].endswith("/jobs/in/search/2")
+    assert get.call_args.kwargs["timeout"] == 20
+    assert get.call_args.kwargs["params"] == {
+        "app_id": "fake-id",
+        "app_key": "fake-key",
+        "what": "data analyst",
+        "where": "bangalore",
+        "max_days_old": 30,
+        "results_per_page": 50,
+    }
+
+
+def test_empty_where_searches_whole_country(online, adzuna_response):
+    get = online((200, adzuna_response))
+    search(where="")
+    assert "where" not in get.call_args.kwargs["params"]
+
+
+def test_same_search_calls_api_once(online, adzuna_response):
+    get = online((200, adzuna_response))
+    first = search()
+    second = search(what=" data  ANALYST ", country="IN")
+    assert get.call_count == 1
+    assert "(cache)" in second.content
+    assert second.artifact == first.artifact
+
+
+def test_empty_result_is_cached(online):
+    get = online((200, {"count": 0, "results": []}))
+    search()
+    assert search().artifact["results"] == []
+    assert get.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "change", [{"what": "x"}, {"where": "x"}, {"country": "us"}, {"max_days_old": 60}, {"page": 2}]
+)
+def test_different_search_is_not_served_from_cache(online, adzuna_response, change):
+    get = online((200, adzuna_response), (200, adzuna_response))
+    search()
+    search(**change)
+    assert get.call_count == 2
+
+
+def test_damaged_cache_file_is_fetched_again(online, adzuna_response):
+    get = online((200, adzuna_response), (200, adzuna_response))
+    search()
+    next(tools.CACHE_DIR.iterdir()).write_text("{broken")
+    assert "(API)" in search().content
+    assert "(cache)" in search().content
+    assert get.call_count == 2
+
+
+@pytest.mark.parametrize("failure", [(429, {}), (500, {}), (503, {}), httpx.ReadTimeout("slow")])
+def test_temporary_error_is_retried(online, adzuna_response, failure):
+    get = online(failure, (200, adzuna_response))
+    assert len(search().artifact["results"]) == 50
+    assert get.call_count == 2
+
+
+@pytest.mark.parametrize("failure", [(429, {}), (502, {}), httpx.ConnectTimeout("slow")])
+def test_gives_up_after_three_retries_with_backoff(online, failure):
+    get = online(*[failure] * 4)
+    message = search()
+    assert message.content.startswith("Error: Adzuna")
+    assert message.artifact is None
+    assert get.call_count == 4
+    assert [call.args[0] for call in tools.time.sleep.call_args_list] == [2, 4, 8]
+
+
+@pytest.mark.parametrize("failure", [(400, {}), (401, {}), (404, {}), httpx.ConnectError("down")])
+def test_permanent_error_is_not_retried(online, failure):
+    get = online(failure)
+    assert search().content.startswith("Error:")
+    assert get.call_count == 1
+
+
+def test_failure_is_not_cached(online, adzuna_response):
+    online((401, {}), (200, adzuna_response))
+    search()
+    assert "(API)" in search().content
+
+
+@pytest.mark.parametrize("body", [[], {}, {"results": None}])
+def test_unexpected_response_is_an_error(online, body):
+    online((200, body))
+    assert search().content == "Error: Adzuna sent a response without a results list"
+
+
+def test_secrets_stay_out_of_errors_and_cache(online):
+    job = {"id": "1", "redirect_url": "https://x/?utm_source=fake-id"}
+    online((401, {}), httpx.ConnectError("https://x/?app_key=fake-key"), (200, {"results": [job]}))
+    outputs = [search(), search(), search()]
+    cached = next(tools.CACHE_DIR.iterdir()).read_text(encoding="utf-8")
+    assert "REDACTED" in cached
+    for text in [cached, *map(repr, outputs)]:
+        assert not any(secret in text for secret in SECRETS)
+
+
+def test_missing_keys_are_an_error(online, monkeypatch):
+    get = online()
+    monkeypatch.setenv("ADZUNA_APP_KEY", " ")
+    assert "ADZUNA_APP_KEY is not set" in search().content
+    get.assert_not_called()
+
+
+def test_offline_uses_matching_fixture_for_any_age():
+    for days in (30, 60):
+        message = search(max_days_old=days)
+        assert "(fixture, age limit not applied)" in message.content
+        assert len(message.artifact["results"]) == 50
+
+
+def test_offline_prefers_cache(online, monkeypatch):
+    online((200, {"count": 0, "results": []}))
+    search()
+    monkeypatch.setenv("ADZUNA_OFFLINE", "1")
+    assert "(cache)" in search().content
+
+
+@pytest.mark.parametrize(
+    "change", [{"what": "nurse"}, {"where": ""}, {"country": "us"}, {"page": 2}]
+)
+def test_offline_unknown_search_is_an_error(change):
+    message = search(**change)
+    assert message.content == "Error: offline mode is on and this search is not saved"
+    tools.httpx.get.assert_not_called()
+
+
+@pytest.mark.parametrize("country, text", [("ae", "no data for country"), ("India", "two-letter")])
+def test_unusable_country_is_an_error(country, text):
+    assert text in search(country=country).content
+
+
+def test_bad_arguments_are_explained_to_the_model():
+    message = search(max_days_old="soon")
+    assert message.content.startswith("Error: invalid arguments (max_days_old:")
+
+
+def test_unexpected_exception_becomes_an_error(monkeypatch):
+    monkeypatch.setattr(tools, "read_cache", Mock(side_effect=RuntimeError("fake-key")))
+    assert search().content == "Error: search failed (RuntimeError)"

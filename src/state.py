@@ -4,7 +4,19 @@ from datetime import datetime
 from operator import add
 from typing import Annotated, Any, TypedDict
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
+
+
+def normalise_country(value: str | None) -> str | None:
+    """Return a lowercase two-letter code, because it goes into the Adzuna URL."""
+    if value is None:
+        return None
+    code = value.strip().lower()
+    # "uk" is common, but the ISO code (and Adzuna's) is "gb".
+    code = "gb" if code == "uk" else code
+    if len(code) != 2 or not (code.isascii() and code.isalpha()):
+        raise ValueError(f"country must be a two-letter ISO code, got {value!r}")
+    return code
 
 
 class HiringRequest(BaseModel):
@@ -14,12 +26,20 @@ class HiringRequest(BaseModel):
     role: str | None = None
     # City or region to hire in, e.g. "Bangalore".
     location: str | None = None
+    # Two-letter ISO country code inferred from the location, e.g. "us" or "in".
+    country: str | None = None
     # Experience level, e.g. "junior" or "senior".
     seniority: str | None = None
     # True for remote, False for on-site.
     remote: bool | None = None
     # ISO code for salaries in the brief, e.g. "INR".
     currency: str | None = None
+
+    @field_validator("country")
+    @classmethod
+    def check_country(cls, value: str | None) -> str | None:
+        """Accept only a two-letter code."""
+        return normalise_country(value)
 
 
 class SearchPlan(BaseModel):
@@ -34,7 +54,7 @@ class SearchPlan(BaseModel):
     # Ignore postings older than this, so the brief reflects the current market.
     max_days_old: int = 30
     # Postings wanted for a useful analysis; fewer than this triggers a broader search.
-    target_count: int = 50
+    target_count: int = 40
 
 
 class Posting(BaseModel):

@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from src.clarity import ClarityCheck, build_messages, merge_requests
+from src.clarity import SYSTEM_PROMPT, ClarityCheck, build_messages, merge_requests
 from src.state import HiringRequest
 
 
@@ -33,6 +33,18 @@ def test_build_messages_has_examples_and_all_context():
     assert '{"role":"Engineer"}' in human.content
     assert "Question: Which discipline?\nAnswer: Civil" in human.content
     assert "Question: Seniority?\nAnswer: (no answer)" in human.content
+
+
+def test_prompt_covers_vague_answers():
+    for text in ('"texas city"', '"any"', '"not sure"', "one sharper follow-up"):
+        assert text in SYSTEM_PROMPT
+    assert "Which city: Houston, Dallas, Austin, or all of Texas?" in SYSTEM_PROMPT
+
+
+def test_merge_requests_keeps_known_country():
+    known = HiringRequest(location="Texas", country="us")
+    merged = merge_requests(known, HiringRequest(location="Houston"))
+    assert merged == HiringRequest(location="Houston", country="us")
 
 
 def test_merge_requests_updates_without_erasing():

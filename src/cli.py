@@ -14,7 +14,7 @@ from langgraph.types import Command
 from src.graph import build_graph
 from src.state import AgentState
 
-# The later nodes are stubs, so the CLI stops before the first of them.
+# The last nodes are still stubs, so searching would use API calls for no real brief.
 STOP_BEFORE = ["plan_search"]
 
 
