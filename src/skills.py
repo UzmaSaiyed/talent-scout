@@ -11,8 +11,14 @@ TOP_SKILLS = 15
 SHARE_CAVEAT = "descriptions are truncated, so shares are a lower bound."
 
 # Other spellings of the same skill, in lowercase. Only true synonyms belong here: "mysql"
-# is not "sql", for example.
+# is not "sql", for example. "c" is not "c++" either, but "c/c++" asks for C++ as well.
 ALIASES = {
+    "c/c++": "c++",
+    "c / c++": "c++",
+    "cpp": "c++",
+    "c sharp": "c#",
+    "csharp": "c#",
+    "dotnet": ".net",
     "postgres": "postgresql",
     "postgre sql": "postgresql",
     "powerbi": "power bi",
@@ -39,15 +45,24 @@ ALIASES = {
     "golang": "go",
     "nodejs": "node.js",
     "node": "node.js",
+    "node js": "node.js",
+    "nextjs": "next.js",
     "reactjs": "react",
     "react.js": "react",
+    "react js": "react",
+    "vuejs": "vue",
+    "vue.js": "vue",
     "k8s": "kubernetes",
     "sklearn": "scikit-learn",
     "scikit learn": "scikit-learn",
     "amazon web services": "aws",
+    "amazon aws": "aws",
+    "aws services": "aws",
+    "aws cloud": "aws",
     "google cloud platform": "gcp",
     "google cloud": "gcp",
     "microsoft azure": "azure",
+    "azure cloud": "azure",
 }
 
 # Words too general to advertise or search for. The extraction prompt already excludes them;

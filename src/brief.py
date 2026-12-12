@@ -24,7 +24,7 @@ from src.stats import (
 )
 
 Confidence = Literal["High", "Medium", "Low"]
-Evidence = Literal["demand", "salary", "disclosure", "recency", "employers", "skills"]
+Evidence = Literal["demand", "salary", "disclosure", "recency", "employers", "skew", "skills"]
 OutlookLabel = Literal["Favourable", "Competitive", "Hard to fill"]
 
 # Skills recommended in the brief.
@@ -42,6 +42,8 @@ MAX_POINTS_COMPETITIVE = 3
 
 # With a smaller share of the postings, the top employer does not dominate the market.
 MIN_DOMINANT_SHARE = 0.1
+# From this share on, one employer's skills and pay can pass for those of the whole market.
+MIN_SKEWED_SHARE = 0.2
 
 # True of every run, so the reader is always told.
 DEFAULT_ASSUMPTIONS = (
@@ -294,6 +296,17 @@ def dominant_employer(stats: dict[str, Any]) -> dict[str, Any] | None:
     return top if top and top["count"] / sample >= MIN_DOMINANT_SHARE else None
 
 
+def skew_text(stats: dict[str, Any]) -> str | None:
+    """Warn if one employer has at least 20% of the postings, else return None."""
+    top, sample = top_employer(stats), stats["demand"]["sample_size"]
+    if top is None or top["count"] / sample < MIN_SKEWED_SHARE:
+        return None
+    return (
+        f"Sample skewed: {top['company']} posts {top['count']} of {sample:,} "
+        f"({top['count'] / sample:.0%}), so skills and pay may reflect that employer"
+    )
+
+
 def rate_share(share: float, n: int) -> tuple[int, Confidence]:
     """Return the sample size and confidence of a share."""
     return n, confidence(n, share_is_consistent(share, n))
@@ -320,6 +333,8 @@ def insight_ratings(
     if stats["top_employers"]:
         employer = top_employer(stats)
         ratings["employers"] = rate_share((employer["count"] if employer else 1) / sample, sample)
+        if skew_text(stats):
+            ratings["skew"] = ratings["employers"]
     skills = analysis["top_skills"][:MAX_SKILLS]
     if skills:
         # One insight covers them all, so it is only as reliable as the weakest share.
@@ -431,6 +446,9 @@ def fixed_texts(state: AgentState) -> dict[str, str]:
         texts["demand"] = demand_text(state)
     if stats["top_employers"] and not dominant_employer(stats):
         texts["employers"] = no_dominance_text(stats)
+    skew = skew_text(stats)
+    if skew:
+        texts["skew"] = f"{skew}."
     outlook = hiring_outlook(stats)
     if not outlook.enough_data:
         # The LLM has nothing to explain here, so its sentence could only be made up.
@@ -595,6 +613,10 @@ def list_assumptions(state: AgentState) -> list[str]:
     wanted, given = state["request"].currency, state["stats"]["salary"]["currency"]
     if wanted and given and clean(wanted) != clean(given):
         found.append(f"salaries are in {given}, not converted to the requested {wanted}")
+    # The postings are kept, so the reader must know that the numbers lean on one employer.
+    skew = skew_text(state["stats"])
+    if skew:
+        found.append(skew)
     return [*found, *DEFAULT_ASSUMPTIONS]
 
 

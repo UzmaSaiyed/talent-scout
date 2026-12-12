@@ -42,6 +42,7 @@ from src.brief import (
     salary_band,
     share_text,
     signal_sentence,
+    skew_text,
     standard_texts,
     text_problem,
     time_window,
@@ -539,6 +540,54 @@ def test_no_dominance_text():
     assert no_dominance_text(stats) == (
         "No employer dominates: none has more than 1 of 49 postings (2%)."
     )
+
+
+def employer_stats(top, sample=49):
+    return make_stats(sample=sample, last_30=sample) | {"top_employers": top}
+
+
+@pytest.mark.parametrize(
+    "count, sample, share", [(9, 49, None), (10, 50, "20%"), (12, 49, "24%"), (39, 196, None)]
+)
+def test_skew_text_starts_at_twenty_percent(count, sample, share):
+    # 39 of 196 is 19.9%: it would be shown as 20%, but is still below the limit.
+    text = skew_text(employer_stats([{"company": "Elastic", "count": count}], sample))
+    expected = (
+        f"Sample skewed: Elastic posts {count} of {sample} ({share}), "
+        "so skills and pay may reflect that employer"
+    )
+    assert text == (expected if share else None)
+
+
+@pytest.mark.parametrize("top", [[], NO_DOMINANT_EMPLOYER])
+def test_skew_text_without_a_top_employer(top):
+    assert skew_text(employer_stats(top)) is None
+    assert skew_text(no_data_state()["stats"]) is None
+
+
+def test_skewed_sample_is_an_insight_and_an_assumption():
+    # Braces in the name must not be taken for a placeholder.
+    state = make_state(employer_stats([{"company": "Elastic {x}", "count": 12}]))
+    brief, problems = build_brief(state, DEFAULT_DRAFT, [])
+    text = (
+        "Sample skewed: Elastic {x} posts 12 of 49 (24%), "
+        "so skills and pay may reflect that employer"
+    )
+    assert problems == []
+    assert [item.evidence for item in brief.insights] == [*ALL_INSIGHTS[:5], "skew", "skills"]
+    skew = insight(brief, "skew")
+    assert (skew.text, skew.n_postings, skew.confidence) == (f"{text}.", 49, "High")
+    assert text in brief.run_notes.assumptions
+    # A warning only: no posting is dropped, and the LLM does not write it.
+    assert brief.run_notes.postings_analysed == state["analysis"]["posting_count"]
+    assert "skew" not in llm_text_names(state)
+
+
+def test_balanced_sample_has_no_skew_warning():
+    state = make_state(employer_stats([{"company": "Elastic", "count": 9}]))
+    brief, _ = build_brief(state, DEFAULT_DRAFT, [])
+    assert "skew" not in [item.evidence for item in brief.insights]
+    assert not any("skewed" in text for text in brief.run_notes.assumptions)
 
 
 def test_fixed_texts_replace_what_the_llm_wrote():

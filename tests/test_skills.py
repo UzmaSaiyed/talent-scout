@@ -14,6 +14,28 @@ from src.stats import share_confidence_reason
         ("py", "python"),
         ("MySQL", "mysql"),  # a different product from SQL
         ("C++", "c++"),
+        ("C/C++", "c++"),
+        ("C / C++", "c++"),
+        ("cpp", "c++"),
+        ("C", "c"),  # a different language from C++
+        ("CSharp", "c#"),
+        ("C Sharp", "c#"),
+        ("dotnet", ".net"),
+        ("JS", "javascript"),
+        ("ts", "typescript"),
+        ("K8s", "kubernetes"),
+        ("Golang", "go"),
+        ("Node", "node.js"),
+        ("NodeJS", "node.js"),
+        ("Node JS", "node.js"),
+        ("NextJS", "next.js"),
+        ("React JS", "react"),
+        ("VueJS", "vue"),
+        ("Vue.js", "vue"),
+        ("AWS Services", "aws"),
+        ("AWS Cloud", "aws"),
+        ("Amazon AWS", "aws"),
+        ("Azure Cloud", "azure"),
         ("  ", ""),
     ],
 )
@@ -33,6 +55,11 @@ def test_top_skills_counts_each_skill_once_per_posting():
     result = top_skills(skills)
     counted = [(item["skill"], item["count"], item["share"]) for item in result]
     assert counted == [("postgresql", 2, 0.5), ("sql", 1, 0.25)]
+
+
+def test_top_skills_merges_c_and_cpp_spellings():
+    result = top_skills([["C/C++", "C++"], ["C/C++"], ["C"]])
+    assert [(item["skill"], item["count"]) for item in result] == [("c++", 2), ("c", 1)]
 
 
 def test_top_skills_keeps_fifteen_and_sorts_ties_by_name():
