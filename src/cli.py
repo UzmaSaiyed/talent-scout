@@ -1,7 +1,7 @@
 """Run the agent from the terminal.
 
 Usage: python -m src.cli "Data Analyst, Bangalore" [--verbose]
-Stops after the search for now, and prints what was searched and found.
+Stops before the brief for now, and prints the search, the postings, their skills and statistics.
 """
 
 import argparse
@@ -14,9 +14,10 @@ from langgraph.types import Command
 
 from src.graph import build_graph
 from src.state import AgentState, Posting
+from src.stats import NO_DOMINANT_EMPLOYER
 
-# analyse and write_brief are still stubs, so their output would be meaningless.
-STOP_BEFORE = ["analyse"]
+# write_brief is still a stub, so its output would be meaningless.
+STOP_BEFORE = ["write_brief"]
 POSTINGS_SHOWN = 5
 
 
@@ -27,14 +28,14 @@ def ask_user(questions: list[str]) -> list[str]:
 
 
 def run_agent(graph: CompiledStateGraph, raw_request: str) -> AgentState:
-    """Run the graph until the search is finished, asking the user when it pauses."""
+    """Run the graph until the statistics are ready, asking the user when it pauses."""
     # Resuming only works on the same thread, so every call shares this config.
     config = {"configurable": {"thread_id": str(uuid4())}}
     next_input: Any = {"raw_request": raw_request}
     while True:
         graph.invoke(next_input, config, interrupt_before=STOP_BEFORE)
         snapshot = graph.get_state(config)
-        # Only clarify creates an interrupt; stopping before analyse does not.
+        # Only clarify creates an interrupt; stopping before write_brief does not.
         if not snapshot.interrupts:
             return snapshot.values
         next_input = Command(resume=ask_user(snapshot.interrupts[0].value))
@@ -63,11 +64,84 @@ def format_posting(posting: Posting) -> str:
     )
 
 
+def format_amount(value: float | None, currency: str | None) -> str:
+    """Show annual pay with its currency."""
+    return "not enough data" if value is None else f"{currency} {value:,.0f}"
+
+
+def format_market_total(demand: dict[str, Any]) -> str:
+    """Show Adzuna's match count and the search it belongs to."""
+    if demand["market_total_count"] is None:
+        return "unknown"
+    # After broadening, the count usually covers a larger area than the user asked for.
+    search = ", ".join(f"{name}={value!r}" for name, value in demand["search"].items())
+    return f"{demand['market_total_count']:,} (largest search: {search})"
+
+
+def format_salary_stats(salary: dict[str, Any]) -> list[str]:
+    """List the salary numbers, one per line."""
+    share = salary["disclosure_share"]
+    return [
+        *(
+            f"{name}: {format_amount(salary[name], salary['currency'])}"
+            for name in ("median", "p25", "p75")
+        ),
+        f"n_with_salary: {salary['n_with_salary']}",
+        f"disclosure_share: {'unknown' if share is None else f'{share:.0%}'}",
+        f"excluded (zero or missing end): {salary['n_missing_end']}",
+    ]
+
+
+def format_employers(top: list[dict[str, Any]] | str) -> list[str]:
+    """List the top employers, or say that none stands out."""
+    if top == NO_DOMINANT_EMPLOYER:
+        return ["no dominant employer (none has more than 1 posting)"]
+    return [f"{item['company']}: {item['count']}" for item in top]
+
+
 def print_list(heading: str, lines: list[str]) -> None:
     """Print a heading and its items."""
     print(f"\n{heading}:")
     for line in lines or ["none"]:
         print(f"- {line}")
+
+
+def format_skill(item: dict[str, Any]) -> str:
+    """Show how many postings name a skill, and how far the share can be trusted."""
+    return (
+        f"{item['skill']}: {item['count']} ({item['share']:.0%}) | "
+        f"{item['confidence']} ({item['confidence_reason']})"
+    )
+
+
+def print_skills(analysis: dict[str, Any]) -> None:
+    """Print the skills named most often, and how many postings they come from."""
+    source = f"from {analysis['analysed_count']} of {analysis['posting_count']} postings"
+    print_list(f"Top skills ({source})", [format_skill(item) for item in analysis["top_skills"]])
+
+
+def print_stats(stats: dict[str, Any]) -> None:
+    """Print the numbers from compute_stats."""
+    salary, recent = stats["salary"], stats["recency"]
+    print(f"\nMarket total on Adzuna: {format_market_total(stats['demand'])}")
+    print_list("Salary (annual)", format_salary_stats(salary))
+    print_list(
+        "Recency (windows overlap)",
+        [
+            *(f"last {days} days: {recent[f'last_{days}_days']}" for days in (7, 14, 30)),
+            f"newest: {recent['newest'] or 'none'}",
+            f"oldest: {recent['oldest'] or 'none'}",
+        ],
+    )
+    print_list("Top 5 employers", format_employers(stats["top_employers"]))
+    print_list(
+        "Confidence",
+        [
+            f"salary: {salary['confidence']} ({salary['confidence_reason']})",
+            f"disclosure_share: {salary['disclosure_confidence']} "
+            f"({salary['disclosure_confidence_reason']})",
+        ],
+    )
 
 
 def print_report(state: AgentState, verbose: bool) -> None:
@@ -79,16 +153,20 @@ def print_report(state: AgentState, verbose: bool) -> None:
             print(note)
 
     # Broadening replaces the plan, so say when this is not the one searched first.
-    widened = " (widened after attempt 1)" if state["fetch_attempts"] > 1 else ""
+    broadened = state["fetch_attempts"] - 1
+    times = "1 time" if broadened == 1 else f"{broadened} times"
+    widened = f" (widened {times})" if broadened else ""
     print(f"\nSearch plan{widened}:")
     print(state["search_plan"].model_dump_json(indent=2))
 
     print_list("Tool calls", [format_call(call) for call in state["tool_calls"]])
     print(f"\nFetch attempts: {state['fetch_attempts']}")
-    print(f"Postings before dedupe and relevance filter: {state['raw_posting_count']}")
+    print(f"Postings before age filter, relevance filter and dedupe: {state['raw_posting_count']}")
     print(f"Postings after: {len(state['postings'])}")
     shown = state["postings"][:POSTINGS_SHOWN]
     print_list(f"First {POSTINGS_SHOWN} postings", [format_posting(item) for item in shown])
+    print_skills(state["analysis"])
+    print_stats(state["stats"])
 
     # Always shown, because they may explain why few postings were found.
     if state.get("errors"):

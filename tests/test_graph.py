@@ -1,3 +1,5 @@
+import json
+from datetime import timedelta
 from itertools import groupby
 
 import pytest
@@ -6,16 +8,28 @@ from langgraph.types import Command
 
 from src.clarity import ClarityCheck
 from src.graph import (
+    add_usable,
+    analyse,
+    analyse_batch,
     build_graph,
     largest_search,
+    merge_skills,
     print_mermaid,
     route_after_clarity,
     route_after_fetch,
+    send_batches,
+    utc_now,
 )
 from src.planning import PlanDraft
 from src.state import HiringRequest, Posting, SearchPlan
-from src.tools import cache_path, normalise_params, write_cache
-from tests.conftest import FIXTURE_ARGS, search_reply
+from tests.conftest import (
+    FIXTURE_ARGS,
+    NOW,
+    cache_jobs,
+    make_recent,
+    search_reply,
+    skills_llm,
+)
 
 CONFIG = {"configurable": {"thread_id": "test"}}
 PLAN = SearchPlan(title_variants=["data analyst"], country="in", target_count=3)
@@ -28,6 +42,8 @@ POSTING = Posting(
 )
 
 
+# Replies that end an attempt: the model is asked to go on until its third mistake.
+STOPPED = [AIMessage("done")] * 3
 CLEAR = ClarityCheck(
     is_clear=True,
     reasons=["Specific role and city"],
@@ -61,22 +77,21 @@ def test_clear_request_never_pauses_and_reaches_end(mock_llm):
         "fetch_postings",
         "broaden",
         "fetch_postings",
+        "broaden",
+        "fetch_postings",
         "analyse",
+        "merge_skills",
         "compute_stats",
         "write_brief",
     ]
-    assert state["fetch_attempts"] == 2
+    assert state["fetch_attempts"] == 3
+    # Widened twice: from the city to the state, then to the whole country.
+    assert state["search_plan"].where is None
     assert state["brief"]
 
 
-def cache_jobs(args, jobs, total=None):
-    """Save a small result for a search, so the offline tool can find it."""
-    params = normalise_params(**({"page": 1} | args))
-    write_cache(params, {"count": len(jobs) if total is None else total, "results": jobs})
-    assert cache_path(params).exists()
-
-
-def test_enough_postings_skip_broadening(mock_llm):
+def test_enough_postings_skip_broadening(mock_llm, adzuna_response):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
     state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
     assert len(state["postings"]) == 44
@@ -86,8 +101,39 @@ def test_enough_postings_skip_broadening(mock_llm):
     assert state["errors"] == []
 
 
+def test_old_postings_are_dropped_before_counting(mock_llm):
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    # The fixture holds 44 unique postings, above the target of 40, but most are too old.
+    assert len(state["postings"]) == 9
+    assert min(posting.created for posting in state["postings"]) >= NOW - timedelta(days=30)
+    assert any("40 too old (over 30 days), 0 irrelevant" in note for note in state["run_notes"])
+    assert any(note.startswith("broaden: only 9 of 40") for note in state["run_notes"])
+    assert state["stats"]["demand"]["sample_size"] == 9
+    assert state["stats"]["top_employers"] == "no_dominant_employer"
+
+
+def test_age_limit_comes_from_the_plan(mock_llm, adzuna_response):
+    recent, older = make_recent(adzuna_response["results"][:2])
+    older["created"] = (NOW - timedelta(days=45)).isoformat()
+    # The model asks for more than the plan's 30 days.
+    args = FIXTURE_ARGS | {"max_days_old": 90}
+    cache_jobs(args, [recent, older])
+    mock_llm(CLEAR, searches=[search_reply(args), *STOPPED, search_reply(args)])
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    notes = [note for note in state["run_notes"] if "too old" in note]
+    assert "1 too old (over 30 days), 0 irrelevant, 1 unique" in notes[0]
+    # Broadening raises the limit to 60 days.
+    assert "0 too old (over 60 days), 0 irrelevant, 2 unique" in notes[1]
+
+
+def test_utc_now_has_a_timezone():
+    # Posting dates have one, and Python cannot compare dates with and without.
+    assert utc_now().utcoffset() == timedelta(0)
+
+
 def test_too_few_postings_broaden_and_merge(mock_llm, adzuna_response):
-    jobs = adzuna_response["results"]
+    jobs = make_recent(adzuna_response["results"])
     nurse = jobs[5] | {"title": "Senior Nurse"}
     cache_jobs(FIXTURE_ARGS, jobs[:3])
     wider_args = FIXTURE_ARGS | {"where": "Karnataka", "max_days_old": 60}
@@ -96,28 +142,28 @@ def test_too_few_postings_broaden_and_merge(mock_llm, adzuna_response):
     mock_llm(
         CLEAR,
         searches=[
-            search_reply(FIXTURE_ARGS, FIXTURE_ARGS | {"what": "unsaved"}),
-            AIMessage("done"),
+            search_reply(FIXTURE_ARGS, FIXTURE_ARGS | {"what": "bi analyst"}),
             search_reply(wider_args),
         ],
     )
     state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
 
     assert [posting.id for posting in state["postings"]] == [str(job["id"]) for job in jobs[:4]]
-    assert state["fetch_attempts"] == 2
+    assert state["fetch_attempts"] == 3
     assert state["raw_posting_count"] == 6
     calls = [(call["attempt"], call["source"]) for call in state["tool_calls"]]
     assert calls == [(1, "cache"), (1, None), (2, "cache")]
     plan = state["search_plan"]
     assert plan.title_variants == ["data analyst", "bi analyst", "reporting analyst"]
-    assert (plan.where, plan.max_days_old) == ("Karnataka", 60)
+    assert (plan.where, plan.max_days_old) == (None, 60)
 
     notes = state["run_notes"]
     assert sum("search_jobs(" in note for note in notes) == 3
     assert any(note.startswith("broaden: only 3 of 40 postings") for note in notes)
     assert any("1 irrelevant, 4 unique" in note for note in notes)
-    # Errors appear in the notes as well as in their own list.
-    assert len(state["errors"]) == 1 and state["errors"][0] in notes
+    # Errors appear in the notes as well as in their own list. The second is from the last
+    # attempt, in which the model asks for no search.
+    assert len(state["errors"]) == 2 and set(state["errors"]) <= set(notes)
 
 
 @pytest.mark.parametrize("totals", [(90, 20, 50), (20, 90, 50), (20, 50, 90)])
@@ -127,20 +173,55 @@ def test_market_total_is_max_across_searches_and_attempts(mock_llm, adzuna_respo
     searches = [FIXTURE_ARGS, second_args, wider_args]
     for args, total in zip(searches, totals):
         cache_jobs(args, adzuna_response["results"][:1], total)
-    failing = FIXTURE_ARGS | {"what": "unsaved"}
-    mock_llm(
-        CLEAR,
-        searches=[
-            search_reply(FIXTURE_ARGS, second_args, failing),
-            AIMessage("done"),
-            search_reply(wider_args),
-        ],
-    )
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS, second_args), search_reply(wider_args)])
     state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
-    assert state["fetch_attempts"] == 2
+    assert state["fetch_attempts"] == 3
     assert state["market_total_count"] == 90
     demand = {"market_total_count": 90, "search": searches[totals.index(90)], "sample_size": 1}
     assert state["stats"]["demand"] == demand
+
+
+def api_notes(state):
+    """Return the run notes about API use, without the node name."""
+    return [note.split(": ", 1)[1] for note in state["run_notes"] if "API calls: " in note]
+
+
+def test_api_calls_are_limited_and_totalled_per_run(mock_llm, monkeypatch):
+    monkeypatch.setattr("src.tools.find_jobs", lambda _: ({"count": 0, "results": []}, "API"))
+    titles = ["data analyst", "bi analyst", "reporting analyst"]
+    reply = search_reply(*(FIXTURE_ARGS | {"what": title} for title in titles))
+    mock_llm(CLEAR, searches=[reply] * 3)
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert api_notes(state) == [
+        "API calls: 2 in attempt 1, 2 in this run (retries not counted)",
+        "API calls: 2 in attempt 2, 4 in this run (retries not counted)",
+        "API calls: 2 in attempt 3, 6 in this run (retries not counted)",
+    ]
+    assert sum(call["used_api"] for call in state["tool_calls"]) == 6
+
+
+def test_saved_searches_count_as_no_api_calls(mock_llm, adzuna_response):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert api_notes(state) == ["API calls: 0 in attempt 1, 0 in this run (retries not counted)"]
+
+
+def test_usable_postings_decide_whether_to_search_another_title(mock_llm):
+    # The fixture has 50 results, above the target of 40, but only 9 are usable.
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS, FIXTURE_ARGS | {"what": "bi analyst"})])
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert [call["args"]["what"] for call in state["tool_calls"]] == ["Data Analyst", "bi analyst"]
+
+
+def test_add_usable_keeps_earlier_postings(adzuna_response):
+    state = {"postings": [POSTING], "search_plan": PLAN, "request": HiringRequest()}
+    postings, summary = add_usable(state, [*make_recent(adzuna_response["results"][:2]), None])
+    assert len(postings) == 3 and postings[0] == POSTING
+    assert summary == (
+        "3 results, 1 malformed, 0 too old (over 30 days), 0 irrelevant, "
+        "3 unique postings in total"
+    )
 
 
 @pytest.mark.parametrize("counts, expected", [([], None), ([None], None), ([None, 0], 0)])
@@ -149,7 +230,8 @@ def test_largest_search_ignores_unknown_counts(counts, expected):
     assert (largest and largest["total_count"]) == expected
 
 
-def test_stats_reach_the_brief(mock_llm):
+def test_stats_reach_the_brief(mock_llm, adzuna_response):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]), total=632)
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
     state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
     stats = state["brief"]["stats"]
@@ -158,8 +240,137 @@ def test_stats_reach_the_brief(mock_llm):
     assert stats["demand"]["sample_size"] == 44
     assert stats["salary"]["currency"] == "INR"
     assert stats["salary"]["confidence"] == "Medium"
-    assert len(stats["top_employers"]) == 5
-    assert stats["recency"]["oldest"] == "2019-06-05"
+    # After removing duplicates, every employer in the fixture has one posting.
+    assert stats["top_employers"] == "no_dominant_employer"
+    assert stats["recency"]["oldest"] == "2026-11-13"
+
+
+def many_jobs(job, count):
+    """Return copies of a job that the graph keeps as separate postings."""
+    return make_recent(
+        [job | {"id": str(i), "company": {"display_name": f"Company {i}"}} for i in range(count)]
+    )
+
+
+def sent_batches(extractor):
+    """Return the posting IDs of every extraction call."""
+    calls = extractor.with_structured_output.return_value.invoke.call_args_list
+    return [
+        [posting["posting_id"] for posting in json.loads(call.args[0][1].content)]
+        for call in calls
+    ]
+
+
+def run_with_250_postings(mock_llm, job, skills):
+    """Run the graph on 250 postings and return the state and the extraction model."""
+    cache_jobs(FIXTURE_ARGS, many_jobs(job, 250))
+    extractor = skills_llm(skills)
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)], extractor=extractor)
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    return state, extractor
+
+
+def test_250_postings_are_analysed_in_10_batches(mock_llm, adzuna_response):
+    def skills(posting):
+        return ["Postgres", "postgresql"] if int(posting["posting_id"]) < 100 else ["MS Excel"]
+
+    state, extractor = run_with_250_postings(mock_llm, adzuna_response["results"][0], skills)
+    batches = sent_batches(extractor)
+    assert [len(batch) for batch in batches] == [25] * 10
+    # Every posting is sent, and only once.
+    assert sorted(int(i) for batch in batches for i in batch) == list(range(250))
+
+    analysis = state["brief"]["analysis"]
+    assert (analysis["posting_count"], analysis["analysed_count"]) == (250, 250)
+    assert analysis["failed_batches"] == []
+    found = [(item["skill"], item["count"], item["share"]) for item in analysis["top_skills"]]
+    assert found == [("excel", 150, 0.6), ("postgresql", 100, 0.4)]
+    assert state["errors"] == []
+    # The step after the batches must run once, not once per batch.
+    assert visited(state).count("merge_skills") == 1
+
+
+def test_one_failing_batch_is_skipped_and_noted(mock_llm, adzuna_response):
+    def skills(posting):
+        if posting["posting_id"] == "30":
+            raise RuntimeError("down")
+        return ["SQL"]
+
+    state, _ = run_with_250_postings(mock_llm, adzuna_response["results"][0], skills)
+    analysis = state["analysis"]
+    assert (analysis["posting_count"], analysis["analysed_count"]) == (250, 225)
+    assert analysis["failed_batches"] == [2]
+    # The share is of the postings that were read, so it stays at 100%.
+    assert (analysis["top_skills"][0]["count"], analysis["top_skills"][0]["share"]) == (225, 1.0)
+    note = (
+        "analyse_batch: batch 2: main model failed (RuntimeError), "
+        "fallback failed (RuntimeError); skipped 25 postings"
+    )
+    assert note in state["run_notes"]
+    assert state["errors"] == [note]
+    assert "merge_skills: 225 of 250 postings analysed, 1 of 10 batches skipped" in (
+        state["run_notes"]
+    )
+    assert state["brief"]
+
+
+def test_no_postings_make_no_extraction_call(mock_llm):
+    extractor = skills_llm()
+    mock_llm(CLEAR, extractor=extractor)
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert sent_batches(extractor) == []
+    assert state["analysis"] == {
+        "posting_count": 0,
+        "analysed_count": 0,
+        "failed_batches": [],
+        "top_skills": [],
+    }
+
+
+def test_second_request_does_not_inherit_skills(mock_llm):
+    mock_llm(CLEAR, CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    graph = build_graph()
+    first = graph.invoke({"raw_request": "Data Analyst"}, CONFIG)
+    assert first["analysis"]["analysed_count"] == 9
+    second = graph.invoke({"raw_request": "Data Analyst"}, CONFIG)
+    assert second["batch_results"] == []
+    assert second["analysis"]["top_skills"] == []
+
+
+@pytest.mark.parametrize("count, sizes", [(1, [1]), (25, [25]), (26, [25, 1])])
+def test_send_batches_splits_postings(count, sizes):
+    sends = send_batches({"postings": [POSTING] * count})
+    assert {send.node for send in sends} == {"analyse_batch"}
+    assert [len(send.arg["batch_postings"]) for send in sends] == sizes
+    assert [send.arg["batch_number"] for send in sends] == list(range(1, len(sizes) + 1))
+
+
+def test_send_batches_without_postings_goes_to_merge():
+    assert send_batches({"postings": []}) == "merge_skills"
+
+
+def test_analyse_notes_the_number_of_batches():
+    state = analyse({"postings": [POSTING] * 26})
+    assert state["run_notes"] == ["analyse: 26 postings in 2 batches"]
+
+
+def test_analyse_batch_notes_a_recovered_failure(monkeypatch):
+    failing = skills_llm(lambda posting: 1 / 0)
+    monkeypatch.setattr("src.graph.get_models", lambda: (failing, skills_llm()))
+    update = analyse_batch({"batch_number": 3, "batch_postings": [POSTING]})
+    item = {"posting_id": "1", "skills": ["SQL"], "seniority": "unspecified"}
+    assert update == {
+        "batch_results": [{"batch_number": 3, "items": [item]}],
+        "run_notes": [
+            "analyse_batch: batch 3: main model failed (ZeroDivisionError); then succeeded"
+        ],
+    }
+
+
+def test_merge_skills_when_every_batch_failed():
+    results = [{"batch_number": 1, "items": None}]
+    analysis = merge_skills({"postings": [POSTING], "batch_results": results})["analysis"]
+    assert (analysis["analysed_count"], analysis["top_skills"]) == (0, [])
 
 
 def test_country_without_adzuna_data_does_not_end_the_run(mock_llm):
@@ -276,7 +487,7 @@ def test_second_request_on_same_thread_starts_clean(mock_llm):
     assert state["request"] == HiringRequest(role="Nurse")
     assert state["clarification_rounds"] == 0
     assert state["clarification_answers"] == []
-    assert state["fetch_attempts"] == 2
+    assert state["fetch_attempts"] == 3
 
 
 @pytest.mark.parametrize(
@@ -299,7 +510,8 @@ def test_route_after_clarity(unclear, rounds, expected):
     [
         (0, 1, "broaden"),
         (2, 1, "broaden"),
-        (2, 2, "analyse"),  # too few, but no attempts left
+        (2, 2, "broaden"),
+        (2, 3, "analyse"),  # too few, but no attempts left
         (3, 1, "analyse"),  # exactly the target
         (4, 1, "analyse"),
         (3, 2, "analyse"),

@@ -1,8 +1,11 @@
+from datetime import timedelta
+
 import pytest
 from langchain_core.messages import AIMessage
 
 from src.fetch import (
     dedupe,
+    filter_recent,
     filter_relevant,
     keywords,
     parse_posting,
@@ -10,8 +13,8 @@ from src.fetch import (
     run_searches,
 )
 from src.state import SearchPlan
-from src.tools import search_jobs
-from tests.conftest import FIXTURE_ARGS, search_reply, tool_llm
+from src.tools import ApiError, search_jobs
+from tests.conftest import FIXTURE_ARGS, NOW, search_reply, tool_llm
 
 PLAN = SearchPlan(title_variants=["data analyst"], country="in", where="Bangalore")
 
@@ -97,6 +100,14 @@ def test_keywords(title, expected):
     assert keywords(title) == expected
 
 
+def test_filter_recent_includes_the_limit(posting):
+    ages = [timedelta(0), timedelta(days=30), timedelta(days=30, seconds=1), timedelta(days=2000)]
+    postings = [posting.model_copy(update={"created": NOW - age}) for age in ages]
+    assert filter_recent(postings, 30, NOW) == postings[:2]
+    assert filter_recent(postings, 60, NOW) == postings[:3]
+    assert filter_recent([], 30, NOW) == []
+
+
 def test_filter_relevant(posting):
     titles = ["Senior Analyst", "Reporting Analysts", "Senior Nurse", "Sales Lead"]
     postings = [posting.model_copy(update={"title": title}) for title in titles]
@@ -108,29 +119,51 @@ def test_filter_relevant_keeps_all_without_keywords(posting):
     assert filter_relevant([posting], ["Senior"]) == [posting]
 
 
+def titles_args(*titles):
+    """Return the arguments of one search per title."""
+    return [FIXTURE_ARGS | {"what": title} for title in titles]
+
+
+def use_source(monkeypatch, source):
+    """Make every search find one posting from this source."""
+    response = {"count": 1, "results": [{"id": "1"}]}
+    monkeypatch.setattr("src.tools.find_jobs", lambda _: (response, source))
+
+
+def searched(results):
+    """Return the titles that were searched, in order."""
+    return [call["args"]["what"] for call in results.calls]
+
+
 def test_run_searches_executes_calls_and_replies_to_model():
     llm = tool_llm(search_reply(FIXTURE_ARGS))
-    results = run_searches(llm, PLAN)
+    plan = PLAN.model_copy(update={"title_variants": ["data analyst", "bi analyst"]})
+    # Never enough, so the model is asked again and sees the reply to its first call.
+    results = run_searches(llm, plan, lambda jobs: 0)
+    messages = llm.bind_tools.return_value.invoke.call_args.args[0]
     llm.bind_tools.assert_called_once_with([search_jobs])
     assert len(results.raw_jobs) == 50
-    assert len(results.notes) == 1 and "50 postings" in results.notes[0]
+    assert "50 postings" in results.notes[0]
     assert results.errors == []
-    reply = llm.bind_tools.return_value.invoke.call_args.args[0][-1]
+    reply = next(message for message in messages if message.type == "tool")
     assert reply.tool_call_id == "call-1"
     # The model gets the summary, not the postings themselves.
     assert len(reply.content) < 200
 
 
-def test_run_searches_reports_error_to_model_and_continues():
+def test_run_searches_records_failed_search_and_tries_next_title():
+    plan = PLAN.model_copy(update={"title_variants": ["nurse", "data analyst"]})
     failing = FIXTURE_ARGS | {"what": "nurse"}
-    results = run_searches(tool_llm(search_reply(failing), search_reply(FIXTURE_ARGS)), PLAN)
+    results = run_searches(
+        tool_llm(search_reply(failing), search_reply(FIXTURE_ARGS)), plan, len
+    )
     assert len(results.raw_jobs) == 50
-    assert len(results.notes) == 2
     assert results.calls == [
         {
             "name": "search_jobs",
             "args": failing,
             "source": None,
+            "used_api": False,
             "result_count": 0,
             "total_count": None,
         },
@@ -138,6 +171,7 @@ def test_run_searches_reports_error_to_model_and_continues():
             "name": "search_jobs",
             "args": FIXTURE_ARGS,
             "source": "fixture",
+            "used_api": False,
             "result_count": 50,
             "total_count": 632,
         },
@@ -145,28 +179,110 @@ def test_run_searches_reports_error_to_model_and_continues():
     assert len(results.errors) == 1 and "offline mode" in results.errors[0]
 
 
+def test_run_searches_stops_at_the_target(monkeypatch):
+    use_source(monkeypatch, "cache")
+    plan = PLAN.model_copy(update={"title_variants": ["a", "b", "c", "d"], "target_count": 2})
+    llm = tool_llm(search_reply(*titles_args("a", "b", "c", "d")))
+    results = run_searches(llm, plan, len)
+    assert searched(results) == ["a", "b"]
+    assert results.notes[-2:] == [
+        "2 requested calls skipped",
+        "searching stopped: 2 postings reach the target of 2",
+    ]
+    assert llm.bind_tools.return_value.invoke.call_count == 1
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_run_searches_stops_at_two_api_calls(monkeypatch, together):
+    use_source(monkeypatch, "API")
+    plan = PLAN.model_copy(update={"title_variants": ["a", "b", "c"]})
+    args = titles_args("a", "b", "c")
+    replies = [search_reply(*args)] if together else [search_reply(item) for item in args]
+    results = run_searches(tool_llm(*replies), plan, len)
+    assert searched(results) == ["a", "b"]
+    assert results.api_calls == 2
+    assert results.notes[-1] == "searching stopped: limit of 2 API calls reached"
+
+
+@pytest.mark.parametrize("source", ["cache", "fixture"])
+def test_run_searches_does_not_limit_saved_searches(monkeypatch, source):
+    use_source(monkeypatch, source)
+    plan = PLAN.model_copy(update={"title_variants": ["a", "b", "c", "d"]})
+    results = run_searches(tool_llm(search_reply(*titles_args("a", "b", "c", "d"))), plan, len)
+    assert searched(results) == ["a", "b", "c", "d"]
+    assert results.api_calls == 0
+    assert results.notes[-1] == "searching stopped: every title was searched"
+
+
+def test_run_searches_counts_failed_api_calls(monkeypatch):
+    def fail(params):
+        raise ApiError("Adzuna returned HTTP 500")
+
+    monkeypatch.setattr("src.tools.find_jobs", fail)
+    plan = PLAN.model_copy(update={"title_variants": ["a", "b", "c"]})
+    results = run_searches(tool_llm(search_reply(*titles_args("a", "b", "c"))), plan, len)
+    assert searched(results) == ["a", "b"]
+    assert (results.api_calls, len(results.errors)) == (2, 2)
+
+
+def test_run_searches_enforces_the_title_order(monkeypatch):
+    use_source(monkeypatch, "cache")
+    plan = PLAN.model_copy(update={"title_variants": ["Data Analyst", "bi analyst"]})
+    llm = tool_llm(
+        search_reply(*titles_args("bi analyst")),
+        # Case and spacing may differ, but a title must not be repeated.
+        search_reply(*titles_args(" data  analyst", "data analyst", "bi analyst")),
+    )
+    results = run_searches(llm, plan, len)
+    assert searched(results) == [" data  analyst", "bi analyst"]
+    assert results.mistakes == 2
+    assert "search for 'bi analyst' not run, because 'Data Analyst' is next" in results.notes
+    messages = llm.bind_tools.return_value.invoke.call_args.args[0]
+    assert any("the next one is 'Data Analyst'" in message.content for message in messages)
+
+
+def test_run_searches_lets_the_model_correct_its_arguments():
+    bad = FIXTURE_ARGS | {"max_days_old": "soon"}
+    results = run_searches(tool_llm(search_reply(bad), search_reply(FIXTURE_ARGS)), PLAN, len)
+    assert len(results.raw_jobs) == 50
+    assert (results.mistakes, results.titles_tried) == (1, 1)
+
+
 @pytest.mark.parametrize(
-    "replies", [[search_reply(*[FIXTURE_ARGS] * 6)], [search_reply(*[FIXTURE_ARGS] * 3)] * 2]
+    "name, args", [("google", {}), ("search_jobs", FIXTURE_ARGS | {"what": "x"})]
 )
-def test_run_searches_stops_at_four_calls(replies):
-    results = run_searches(tool_llm(*replies), PLAN)
-    assert len(results.raw_jobs) == 4 * 50
-    assert "call limit reached, 2 calls skipped" in results.notes
+def test_run_searches_stops_after_three_mistakes(name, args):
+    unusable = AIMessage("", tool_calls=[{"name": name, "args": args, "id": "1"}])
+    llm = tool_llm(*[unusable] * 10)
+    results = run_searches(llm, PLAN, len)
+    assert llm.bind_tools.return_value.invoke.call_count == 3
+    assert "searching stopped: the model made 3 unusable replies or calls" in results.notes
+    assert results.errors
 
 
-def test_run_searches_counts_bad_calls_towards_limit():
-    unknown = AIMessage("", tool_calls=[{"name": "google", "args": {}, "id": "1"}])
-    llm = tool_llm(*[unknown] * 10)
-    results = run_searches(llm, PLAN)
-    assert llm.bind_tools.return_value.invoke.call_count == 4
-    assert len(results.errors) == 4 and "no tool named 'google'" in results.errors[0]
+def test_run_searches_asks_a_model_that_stops_early_to_continue(monkeypatch):
+    use_source(monkeypatch, "cache")
+    plan = PLAN.model_copy(update={"title_variants": ["a", "b"]})
+    first, second = (search_reply(args) for args in titles_args("a", "b"))
+    llm = tool_llm(first, AIMessage(""), second)
+    results = run_searches(llm, plan, len)
+    assert searched(results) == ["a", "b"]
+    request = llm.bind_tools.return_value.invoke.call_args.args[0]
+    assert any(
+        message.content
+        == "Do not stop yet: only 1 of 40 postings are usable. Search the next title: 'b'"
+        for message in request
+    )
 
 
 def test_run_searches_keeps_results_when_llm_fails():
-    results = run_searches(tool_llm(search_reply(FIXTURE_ARGS), RuntimeError("secret")), PLAN)
+    plan = PLAN.model_copy(update={"title_variants": ["data analyst", "bi analyst"]})
+    llm = tool_llm(search_reply(FIXTURE_ARGS), RuntimeError("secret"))
+    results = run_searches(llm, plan, lambda jobs: 0)
     assert len(results.raw_jobs) == 50
     assert results.errors == ["the LLM call failed (RuntimeError)"]
 
 
 def test_run_searches_records_when_model_makes_no_calls():
-    assert run_searches(tool_llm(), PLAN).errors == ["the model made no search calls"]
+    results = run_searches(tool_llm(), PLAN, len)
+    assert results.errors == ["the model made no usable search calls"]

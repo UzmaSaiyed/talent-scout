@@ -32,6 +32,11 @@ def test_get_llm_names_missing_variable(monkeypatch, name):
         llm.get_llm()
 
 
+def test_get_models_returns_main_then_fallback(monkeypatch):
+    monkeypatch.setattr(llm, "init_chat_model", lambda name, **kwargs: name)
+    assert llm.get_models() == ("main-model", "backup-model")
+
+
 def test_get_llm_uses_fallback_when_main_model_fails(monkeypatch):
     def fail(_):
         raise RuntimeError("main model down")

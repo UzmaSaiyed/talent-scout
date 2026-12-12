@@ -26,7 +26,13 @@ def load_model(env_name: str) -> BaseChatModel:
     )
 
 
+def get_models() -> tuple[BaseChatModel, BaseChatModel]:
+    """Return the main and the fallback model, for callers that decide when to switch."""
+    load_dotenv(ENV_PATH)
+    return load_model("LLM_MODEL"), load_model("LLM_FALLBACK_MODEL")
+
+
 def get_llm() -> RunnableWithFallbacks:
     """Return the main model, with the fallback used if a call to it fails."""
-    load_dotenv(ENV_PATH)
-    return load_model("LLM_MODEL").with_fallbacks([load_model("LLM_FALLBACK_MODEL")])
+    main, fallback = get_models()
+    return main.with_fallbacks([fallback])

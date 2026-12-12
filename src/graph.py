@@ -1,8 +1,9 @@
-"""The agent graph. analyse and write_brief are still stubs.
+"""The agent graph. write_brief is still a stub.
 
 Print the diagram with: python -m src.graph
 """
 
+import math
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -10,11 +11,12 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import interrupt
+from langgraph.types import Overwrite, Send, interrupt
 
 from src.clarity import ClarityCheck, build_messages, merge_requests
-from src.fetch import dedupe, filter_relevant, parse_postings, run_searches
-from src.llm import get_llm
+from src.extract import extract_batch
+from src.fetch import dedupe, filter_recent, filter_relevant, parse_postings, run_searches
+from src.llm import get_llm, get_models
 from src.planning import (
     BroadenDraft,
     PlanDraft,
@@ -23,21 +25,31 @@ from src.planning import (
     plan_messages,
     widen_plan,
 )
-from src.state import AgentState, HiringRequest, Posting, SearchPlan
+from src.skills import top_skills
+from src.state import AgentState, HiringRequest, Posting, SearchPlan, SkillBatch
 from src.stats import (
     COUNTRY_CURRENCY,
     confidence,
+    pay_confidence_reason,
     pay_is_consistent,
     recency,
     salary_summary,
+    share_confidence_reason,
     share_is_consistent,
     top_employers,
 )
 
-# One normal fetch plus one broader one, to limit API use and waiting time.
-MAX_FETCH_ATTEMPTS = 2
+# One normal fetch plus up to two broader ones, to limit API use and waiting time.
+MAX_FETCH_ATTEMPTS = 3
 # After this many rounds of questions, carry on with what we know.
 MAX_CLARIFICATION_ROUNDS = 2
+# Postings per extraction call. Small enough for the model to cover every one of them.
+BATCH_SIZE = 25
+
+
+def utc_now() -> datetime:
+    """Return the current time. A separate function, so tests can fix the date."""
+    return datetime.now(timezone.utc)
 
 
 def intake(state: AgentState) -> AgentState:
@@ -110,34 +122,56 @@ def largest_search(tool_calls: list[dict[str, Any]]) -> dict[str, Any] | None:
     return max(counted, key=lambda call: call["total_count"], default=None)
 
 
-def fetch_postings(state: AgentState) -> AgentState:
-    """Run the plan's searches and add the relevant, unique postings to the state."""
+def add_usable(state: AgentState, raw_jobs: list[Any]) -> tuple[list[Posting], str]:
+    """Add the recent, relevant, unique results to the postings found so far.
+
+    Also returns a summary of what was left out.
+    """
     plan = state["search_plan"]
-    attempts = state["fetch_attempts"] + 1
-    results = run_searches(get_llm(), plan)
-    parsed, malformed = parse_postings(results.raw_jobs)
+    parsed, malformed = parse_postings(raw_jobs)
+    # The plan's limit, because the model may have passed a different one to the tool.
+    recent = filter_recent(parsed, plan.max_days_old, utc_now())
 
     role = state["request"].role
     titles = plan.title_variants + ([role] if role else [])
-    relevant = filter_relevant(parsed, titles)
+    relevant = filter_relevant(recent, titles)
     # Postings from an earlier attempt are kept, because this list replaces the old one.
     postings = dedupe(state["postings"] + relevant)
+    summary = (
+        f"{len(raw_jobs)} results, {malformed} malformed, "
+        f"{len(parsed) - len(recent)} too old (over {plan.max_days_old} days), "
+        f"{len(recent) - len(relevant)} irrelevant, {len(postings)} unique postings in total"
+    )
+    return postings, summary
+
+
+def fetch_postings(state: AgentState) -> AgentState:
+    """Run the plan's searches and add the usable postings to the state."""
+    attempts = state["fetch_attempts"] + 1
+    # Counts the same postings as route_after_fetch, so both agree on what is enough.
+    results = run_searches(
+        get_llm(), state["search_plan"], lambda raw_jobs: len(add_usable(state, raw_jobs)[0])
+    )
+    postings, summary = add_usable(state, results.raw_jobs)
 
     tool_calls = state["tool_calls"] + [{"attempt": attempts} | call for call in results.calls]
     # The maximum, not the sum, because the same posting can match several searches.
     largest = largest_search(tool_calls)
 
-    summary = (
-        f"attempt {attempts}: {len(results.raw_jobs)} results, {malformed} malformed, "
-        f"{len(parsed) - len(relevant)} irrelevant, {len(postings)} unique postings in total"
-    )
+    run_api_calls = sum(call["used_api"] for call in tool_calls)
+    notes = [
+        *results.notes,
+        f"attempt {attempts}: {summary}",
+        f"API calls: {results.api_calls} in attempt {attempts}, {run_api_calls} in this run "
+        "(retries not counted)",
+    ]
     return {
         "postings": postings,
         "raw_posting_count": state["raw_posting_count"] + len(results.raw_jobs),
         "market_total_count": largest["total_count"] if largest else None,
         "tool_calls": tool_calls,
         "fetch_attempts": attempts,
-        "run_notes": [f"fetch_postings: {note}" for note in [*results.notes, summary]],
+        "run_notes": [f"fetch_postings: {note}" for note in notes],
         "errors": [f"fetch_postings: {error}" for error in results.errors],
     }
 
@@ -165,11 +199,60 @@ def broaden(state: AgentState) -> AgentState:
 
 
 def analyse(state: AgentState) -> AgentState:
-    """Stub: count the postings."""
+    """Prepare the skill extraction. send_batches then starts one task per batch."""
+    count = len(state["postings"])
     return {
-        "analysis": {"posting_count": len(state["postings"])},
-        "run_notes": ["analyse: stub analysis"],
+        # batch_results only ever grows, so without this a second request on the same
+        # thread would also count the first one's skills.
+        "batch_results": Overwrite([]),
+        "run_notes": [f"analyse: {count} postings in {math.ceil(count / BATCH_SIZE)} batches"],
     }
+
+
+def send_batches(state: AgentState) -> list[Send] | Literal["merge_skills"]:
+    """Start one parallel analyse_batch task per batch of postings."""
+    postings = state["postings"]
+    batches = [postings[i : i + BATCH_SIZE] for i in range(0, len(postings), BATCH_SIZE)]
+    sends = [
+        Send("analyse_batch", SkillBatch(batch_number=number, batch_postings=batch))
+        for number, batch in enumerate(batches, start=1)
+    ]
+    # With nothing to send, the run would end here without a brief.
+    return sends or "merge_skills"
+
+
+def analyse_batch(batch: SkillBatch) -> AgentState:
+    """Extract the skills of one batch, or skip it if every attempt fails."""
+    number, postings = batch["batch_number"], batch["batch_postings"]
+    result = extract_batch(*get_models(), postings)
+    items = None if result.items is None else [item.model_dump() for item in result.items]
+    update: AgentState = {"batch_results": [{"batch_number": number, "items": items}]}
+    if result.failures:
+        outcome = f"skipped {len(postings)} postings" if items is None else "then succeeded"
+        note = f"analyse_batch: batch {number}: {', '.join(result.failures)}; {outcome}"
+        update["run_notes"] = [note]
+        if items is None:
+            update["errors"] = [note]
+    return update
+
+
+def merge_skills(state: AgentState) -> AgentState:
+    """Combine the batches and count the skills in Python."""
+    results = state["batch_results"]
+    failed = [result["batch_number"] for result in results if result["items"] is None]
+    items = [item for result in results for item in result["items"] or []]
+    analysis = {
+        "posting_count": len(state["postings"]),
+        # What the shares are based on: postings in a skipped batch were never read.
+        "analysed_count": len(items),
+        "failed_batches": failed,
+        "top_skills": top_skills([item["skills"] for item in items]),
+    }
+    note = (
+        f"merge_skills: {len(items)} of {len(state['postings'])} postings analysed, "
+        f"{len(failed)} of {len(results)} batches skipped"
+    )
+    return {"analysis": analysis, "run_notes": [note]}
 
 
 def compute_stats(state: AgentState) -> AgentState:
@@ -179,7 +262,8 @@ def compute_stats(state: AgentState) -> AgentState:
     # None for a country Adzuna does not cover, which must not end the run.
     currency = COUNTRY_CURRENCY.get(state["search_plan"].country)
     salary = salary_summary(postings, currency)
-    share_consistent = share_is_consistent(salary["disclosure_share"], len(postings))
+    share = salary["disclosure_share"]
+    share_consistent = share_is_consistent(share, len(postings))
     largest = largest_search(state["tool_calls"])
     stats = {
         "demand": {
@@ -192,9 +276,11 @@ def compute_stats(state: AgentState) -> AgentState:
         | {
             "currency": currency,
             "confidence": confidence(salary["n_with_salary"], pay_is_consistent(salary)),
+            "confidence_reason": pay_confidence_reason(salary),
             "disclosure_confidence": confidence(len(postings), share_consistent),
+            "disclosure_confidence_reason": share_confidence_reason(share, len(postings)),
         },
-        "recency": recency(postings, datetime.now(timezone.utc)),
+        "recency": recency(postings, utc_now()),
         "top_employers": top_employers(postings),
     }
     note = (
@@ -243,6 +329,8 @@ def build_graph() -> CompiledStateGraph:
         fetch_postings,
         broaden,
         analyse,
+        analyse_batch,
+        merge_skills,
         compute_stats,
         write_brief,
     ):
@@ -256,7 +344,11 @@ def build_graph() -> CompiledStateGraph:
     graph.add_edge("plan_search", "fetch_postings")
     graph.add_conditional_edges("fetch_postings", route_after_fetch)
     graph.add_edge("broaden", "fetch_postings")
-    graph.add_edge("analyse", "compute_stats")
+    # The targets are listed because LangGraph cannot read them from a Send.
+    graph.add_conditional_edges("analyse", send_batches, ["analyse_batch", "merge_skills"])
+    # Runs once, after all the batches have finished.
+    graph.add_edge("analyse_batch", "merge_skills")
+    graph.add_edge("merge_skills", "compute_stats")
     graph.add_edge("compute_stats", "write_brief")
     graph.add_edge("write_brief", END)
 

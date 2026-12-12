@@ -85,6 +85,14 @@ class Posting(BaseModel):
     redirect_url: str
 
 
+class SkillBatch(TypedDict):
+    """Input of one analyse_batch task. Not part of the state."""
+
+    # Counted from 1, to name the batch in the notes.
+    batch_number: int
+    batch_postings: list[Posting]
+
+
 # total=False because a run starts with only raw_request and nodes fill in the rest.
 class AgentState(TypedDict, total=False):
     """State passed between nodes. A node returns only the fields it changes."""
@@ -111,12 +119,17 @@ class AgentState(TypedDict, total=False):
     # far more than we fetch. None if no search reported a count.
     market_total_count: int | None
     # Every tool call made: attempt, name, args, source ("cache", "fixture", "API", or
-    # None if it failed), result_count (postings received) and total_count (all matches
-    # on Adzuna, None if unknown). Plain dicts, so checkpoints can store them.
+    # None if it failed), used_api (True if it reached Adzuna, even if it failed),
+    # result_count (postings received) and total_count (all matches on Adzuna, None if
+    # unknown). Plain dicts, so checkpoints can store them.
     tool_calls: list[dict[str, Any]]
     # Number of fetches completed; stops the broaden loop from running forever.
     fetch_attempts: int
-    # What analyse found in the postings.
+    # One entry per batch: batch_number and items (posting_id, skills and seniority per
+    # posting), with items None if the batch was skipped. Appended, because batches run in
+    # parallel. Plain dicts, so checkpoints can store them.
+    batch_results: Annotated[list[dict[str, Any]], add]
+    # posting_count, analysed_count, failed_batches and top_skills, counted in Python.
     analysis: dict[str, Any]
     # Demand, salary, recency and employer numbers, computed in Python, never by the LLM.
     stats: dict[str, Any]

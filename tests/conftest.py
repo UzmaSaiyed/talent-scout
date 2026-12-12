@@ -1,5 +1,6 @@
 import json
-from itertools import count
+from datetime import datetime, timedelta, timezone
+from itertools import chain, count, repeat
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -8,9 +9,13 @@ from langchain_core.messages import AIMessage
 
 from src import tools
 from src.clarity import ClarityCheck
+from src.extract import BatchSkills, PostingSkills
 from src.planning import BroadenDraft, PlanDraft
+from src.tools import cache_path, normalise_params, write_cache
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "adzuna_in_data_analyst.json"
+# Shortly after the fixture was saved, so its postings keep the same age in every run.
+NOW = datetime(2026, 12, 12, tzinfo=timezone.utc)
 # These arguments match the saved fixture, so the call works offline.
 FIXTURE_ARGS = {"what": "Data Analyst", "where": "Bangalore", "country": "in", "max_days_old": 30}
 DEFAULT_PLAN = PlanDraft(
@@ -30,10 +35,31 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(tools.httpx, "get", blocked)
 
 
+@pytest.fixture(autouse=True)
+def fixed_date(monkeypatch):
+    """Make the graph see NOW as the current time."""
+    monkeypatch.setattr("src.graph.utc_now", lambda: NOW)
+
+
 @pytest.fixture
 def adzuna_response():
     """Return a fresh copy of the saved Adzuna response."""
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+
+
+def make_recent(jobs):
+    """Return copies of the jobs dated within the 30 days before NOW."""
+    return [
+        job | {"created": (NOW - timedelta(days=index % 30)).isoformat()}
+        for index, job in enumerate(jobs)
+    ]
+
+
+def cache_jobs(args, jobs, total=None):
+    """Save a small result for a search, so the offline tool can find it."""
+    params = normalise_params(**({"page": 1} | args))
+    write_cache(params, {"count": len(jobs) if total is None else total, "results": jobs})
+    assert cache_path(params).exists()
 
 
 def search_reply(*searches):
@@ -46,7 +72,34 @@ def search_reply(*searches):
 def tool_llm(*replies):
     """Return an LLM whose tool-calling replies are given in order, then no more calls."""
     llm = Mock()
-    llm.bind_tools.return_value.invoke.side_effect = [*replies, *[AIMessage("done")] * 10]
+    llm.bind_tools.return_value.invoke.side_effect = chain(
+        replies, repeat(AIMessage("done"))
+    )
+    return llm
+
+
+def name_sql(posting):
+    """Return the skills of a posting in the prompt: the same for every one."""
+    return ["SQL"]
+
+
+def skills_llm(skills=name_sql):
+    """Return an LLM that extracts skills(posting) from each posting in its prompt.
+
+    It answers from the prompt, because parallel batches arrive in no fixed order.
+    """
+
+    def answer(messages):
+        items = [
+            PostingSkills(
+                posting_id=posting["posting_id"], skills=skills(posting), seniority="unspecified"
+            )
+            for posting in json.loads(messages[1].content)
+        ]
+        return BatchSkills(postings=items)
+
+    llm = Mock()
+    llm.with_structured_output.return_value.invoke.side_effect = answer
     return llm
 
 
@@ -54,10 +107,11 @@ def tool_llm(*replies):
 def mock_llm(monkeypatch):
     """Replace the LLM with one that returns the given clarity checks in order.
 
-    Planning, broadening and searching have defaults; by default no search is made.
+    Planning, broadening, searching and extracting have defaults; by default no search is
+    made. extractor stands for both the main and the fallback model.
     """
 
-    def install(*checks, plan=DEFAULT_PLAN, broader=DEFAULT_BROADER, searches=()):
+    def install(*checks, plan=DEFAULT_PLAN, broader=DEFAULT_BROADER, searches=(), extractor=None):
         clarity = Mock()
         clarity.invoke.side_effect = list(checks)
         by_schema = {ClarityCheck: clarity, PlanDraft: Mock(), BroadenDraft: Mock()}
@@ -68,6 +122,8 @@ def mock_llm(monkeypatch):
         llm = tool_llm(*searches)
         llm.with_structured_output.side_effect = by_schema.__getitem__
         monkeypatch.setattr("src.graph.get_llm", lambda: llm)
+        models = (extractor or skills_llm(),) * 2
+        monkeypatch.setattr("src.graph.get_models", lambda: models)
         return clarity
 
     return install

@@ -69,11 +69,17 @@ PERIOD_WORDS: dict[Period, re.Pattern[str]] = {
     "month": re.compile(r"\bper month\b|/\s?month\b|\bmonthly (salary|rate|pay|wage)", re.I),
 }
 
+# Returned instead of a ranking when no employer has more than one posting.
+NO_DOMINANT_EMPLOYER = "no_dominant_employer"
+
 # Fewer salaries than this say nothing about a market, so no median is given.
 MIN_SALARIES = 3
+# Postings needed for Medium and High confidence; see confidence().
+MEDIUM_MIN_N = 10
+HIGH_MIN_N = 30
 MAX_PAY_SPREAD = 0.5
 MAX_SHARE_MARGIN = 0.15
-# Number of standard errors in a 95% margin of error.
+# Number of standard errors on each side of a 95% interval.
 Z_95 = 1.96
 
 
@@ -135,8 +141,9 @@ def discloses_salary(posting: Posting) -> bool:
 def salary_summary(postings: list[Posting], currency: str | None) -> dict[str, Any]:
     """Summarise annual pay. Median and percentiles are None under 3 usable salaries.
 
-    n_with_salary counts the salaries behind the median. disclosure_share also includes
-    postings that give only one end of the range, so it can cover more postings.
+    n_with_salary counts the salaries behind the median. n_missing_end counts the postings
+    left out of it because one end of the range is 0 or missing. They still count in
+    disclosure_share, because the employer did give some pay information.
     """
     midpoints = [normalize_salary(posting, currency) for posting in postings]
     salaries = [salary for salary in midpoints if salary is not None]
@@ -144,13 +151,15 @@ def salary_summary(postings: list[Posting], currency: str | None) -> dict[str, A
     if len(salaries) >= MIN_SALARIES:
         # "inclusive" keeps the percentiles within the salaries seen.
         p25, median, p75 = quantiles(salaries, n=4, method="inclusive")
-    disclosed = sum(discloses_salary(posting) for posting in postings)
+    disclosed = [posting for posting in postings if discloses_salary(posting)]
+    missing_end = [job for job in disclosed if not (job.salary_min and job.salary_max)]
     return {
         "median": median,
         "p25": p25,
         "p75": p75,
         "n_with_salary": len(salaries),
-        "disclosure_share": disclosed / len(postings) if postings else None,
+        "n_missing_end": len(missing_end),
+        "disclosure_share": len(disclosed) / len(postings) if postings else None,
     }
 
 
@@ -167,8 +176,13 @@ def recency(postings: list[Posting], now: datetime) -> dict[str, Any]:
     }
 
 
-def top_employers(postings: list[Posting], n: int = 5) -> list[dict[str, Any]]:
-    """Return the employers with the most postings. Unnamed employers are left out."""
+def top_employers(
+    postings: list[Posting], n: int = 5
+) -> list[dict[str, Any]] | Literal["no_dominant_employer"]:
+    """Return the employers with the most postings, or a flag if none has more than one.
+
+    Unnamed employers are left out. The list is empty when no posting names its employer.
+    """
     counts: Counter[str] = Counter()
     names: dict[str, str] = {}
     for posting in postings:
@@ -176,23 +190,56 @@ def top_employers(postings: list[Posting], n: int = 5) -> list[dict[str, Any]]:
         if key:
             counts[key] += 1
             names.setdefault(key, posting.company)
+    # With one posting each, a "top 5" would only be the first five names in the alphabet.
+    if counts and max(counts.values()) == 1:
+        return NO_DOMINANT_EMPLOYER
     # Ties are sorted by name, so the result does not depend on the search order.
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     return [{"company": names[key], "count": count} for key, count in ranked[:n]]
 
 
+def pay_spread(summary: dict[str, Any]) -> float | None:
+    """Return IQR/median: how wide the middle half of salaries is."""
+    if summary["median"] is None:
+        return None
+    return (summary["p75"] - summary["p25"]) / summary["median"]
+
+
 def pay_is_consistent(summary: dict[str, Any]) -> bool:
     """Tell whether the middle half of salaries is close together: IQR/median <= 0.5."""
-    if summary["median"] is None:
-        return False
-    return (summary["p75"] - summary["p25"]) / summary["median"] <= MAX_PAY_SPREAD
+    spread = pay_spread(summary)
+    return spread is not None and spread <= MAX_PAY_SPREAD
+
+
+def share_interval(share: float | None, n: int) -> tuple[float, float] | None:
+    """Return the 95% Wilson score interval of a share of n postings.
+
+    The normal margin of error is 0 for a share of 0% or 100%, as if even 3 postings
+    proved it. The Wilson interval still has a width there, and stays within 0 to 1.
+    """
+    if share is None or n == 0:
+        return None
+    z2 = Z_95**2
+    centre = (share + z2 / (2 * n)) / (1 + z2 / n)
+    half_width = Z_95 * math.sqrt(share * (1 - share) / n + z2 / (4 * n**2)) / (1 + z2 / n)
+    # Rounding can put the ends just outside the possible values.
+    return max(0.0, centre - half_width), min(1.0, centre + half_width)
+
+
+def share_margin(share: float | None, n: int) -> float | None:
+    """Return half the width of the share's 95% Wilson interval.
+
+    The interval is not centred on the share, so this measures precision only: share ±
+    margin is not the interval.
+    """
+    interval = share_interval(share, n)
+    return None if interval is None else (interval[1] - interval[0]) / 2
 
 
 def share_is_consistent(share: float | None, n: int) -> bool:
-    """Tell whether a share of n postings has a 95% margin of error within 15 points."""
-    if share is None or n == 0:
-        return False
-    return Z_95 * math.sqrt(share * (1 - share) / n) <= MAX_SHARE_MARGIN
+    """Tell whether the share's 95% Wilson interval has a half-width of at most 15 points."""
+    margin = share_margin(share, n)
+    return margin is not None and margin <= MAX_SHARE_MARGIN
 
 
 def confidence(n: int, consistency: bool) -> Literal["High", "Medium", "Low"]:
@@ -205,9 +252,44 @@ def confidence(n: int, consistency: bool) -> Literal["High", "Medium", "Low"]:
     Consistency is checked separately, because a large sample can still disagree:
     - pay (pay_is_consistent): IQR/median <= 0.5, so the middle half of salaries spans at
       most half the median.
-    - shares (share_is_consistent): the 95% margin of error is at most 15 points. A share
-      near 50% needs about 43 postings for that.
+    - shares (share_is_consistent): half the width of the 95% Wilson score interval is at
+      most 15 points. A share near 50% needs 39 postings for that. Unlike the normal margin
+      of error, Wilson also works for shares of 0% and 100%, where the normal one is always 0.
     """
-    if n < 10:
+    if n < MEDIUM_MIN_N:
         return "Low"
-    return "High" if n >= 30 and consistency else "Medium"
+    return "High" if n >= HIGH_MIN_N and consistency else "Medium"
+
+
+def size_reason(n: int, unit: str) -> str:
+    """Explain what the sample size means for the confidence rating."""
+    if n < MEDIUM_MIN_N:
+        return f"{n} {unit}, fewer than the {MEDIUM_MIN_N} needed for Medium"
+    if n < HIGH_MIN_N:
+        return f"{n} {unit}, fewer than the {HIGH_MIN_N} needed for High"
+    return f"{n} {unit}, enough for High"
+
+
+def pay_confidence_reason(summary: dict[str, Any]) -> str:
+    """Explain the pay confidence rating: sample size and spread."""
+    size = size_reason(summary["n_with_salary"], "usable salaries")
+    spread = pay_spread(summary)
+    if spread is None:
+        return f"{size}; too few for a median"
+    verdict = "within" if pay_is_consistent(summary) else "above"
+    return f"{size}; IQR/median is {spread:.3f}, {verdict} the {MAX_PAY_SPREAD} limit"
+
+
+def share_confidence_reason(share: float | None, n: int) -> str:
+    """Explain the confidence rating of a share: sample size and Wilson interval."""
+    size = size_reason(n, "postings")
+    interval = share_interval(share, n)
+    if interval is None:
+        return f"{size}; no share to rate"
+    low, high = interval
+    verdict = "within" if share_is_consistent(share, n) else "above"
+    half_width, limit = share_margin(share, n) * 100, MAX_SHARE_MARGIN * 100
+    return (
+        f"{size}; 95% Wilson interval is {low:.1%} to {high:.1%}, "
+        f"half-width {half_width:.1f} points, {verdict} the {limit:.0f} limit"
+    )

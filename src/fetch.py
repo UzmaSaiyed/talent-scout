@@ -1,7 +1,9 @@
 """Let the LLM run the searches, then turn the results into clean postings."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolCall, ToolMessage
@@ -9,21 +11,25 @@ from langchain_core.runnables import Runnable
 from pydantic import ValidationError
 
 from src.state import Posting, SearchPlan
-from src.tools import search_jobs
+from src.tools import failed_search, search_jobs
 
-# Hard limit on searches per fetch, to protect the Adzuna quota. It counts the calls
-# the model makes; retries inside one call are limited separately in src/tools.py.
-MAX_SEARCH_CALLS = 4
+# Limits per fetch attempt, to protect the Adzuna quota. Saved responses (cache and fixtures)
+# are free. Retries inside one call are not counted; src/tools.py limits them separately.
+MAX_API_CALLS = 2
+# Unusable replies from the model, after which the attempt ends instead of looping forever.
+MAX_MISTAKES = 3
 
-FETCH_PROMPT = f"""\
+FETCH_PROMPT = """\
 You collect job postings with the search_jobs tool. Follow the search plan:
 
-- Search one title variant per call, with the plan's where, country and max_days_old.
-  If the plan's where is null, pass "".
-- You have at most {MAX_SEARCH_CALLS} calls in total, so start with the most useful titles.
-- If a title has many more matches than one page shows, you may ask for its next page.
-- If a call returns an error, do not repeat the same call.
-- Stop calling the tool once you have about target_count postings or nothing useful is left.
+- Search the title_variants in the plan's order, starting with the first. Copy each title
+  exactly, and search it once, one title per call.
+- Use the plan's where, country and max_days_old. If the plan's where is null, pass "".
+- You may request several titles in one reply. They run in order, and the rest are skipped
+  once there are enough postings or the API limit is reached.
+- If a call returns an error about its arguments, correct them. After any other error,
+  go on to the next title.
+- Do not stop by yourself. Many results are old or irrelevant, so they do not all count.
 """
 
 # Words that say nothing about the kind of job. Without this list, "Senior Data Analyst"
@@ -43,6 +49,14 @@ class SearchResults:
     calls: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # How many of the plan's titles have been searched, successfully or not.
+    titles_tried: int = 0
+    mistakes: int = 0
+
+    @property
+    def api_calls(self) -> int:
+        """Count the searches that reached Adzuna, including failed ones."""
+        return sum(call["used_api"] for call in self.calls)
 
     def add_error(self, message: str) -> None:
         """Record a problem in both the notes and the errors."""
@@ -57,19 +71,25 @@ def execute_call(call: ToolCall, results: SearchResults) -> ToolMessage:
     else:
         text = f"Error: there is no tool named {call['name']!r}"
         message = ToolMessage(text, tool_call_id=call["id"])
-    line = f"{call['name']}({call['args']}) -> {message.content}"
-    # Only a successful search has an artifact.
-    found = message.artifact or {"source": None, "results": [], "total": None}
+    # No artifact means that no search ran: an unknown tool or invalid arguments. The title
+    # does not count as tried then, so the model can correct the call.
+    if message.artifact is None:
+        results.mistakes += 1
+    else:
+        results.titles_tried += 1
+    found = message.artifact or failed_search(used_api=False)
     results.calls.append(
         {
             "name": call["name"],
             "args": call["args"],
             "source": found["source"],
+            "used_api": found["used_api"],
             "result_count": len(found["results"]),
             "total_count": found["total"],
         }
     )
-    if message.artifact is None:
+    line = f"{call['name']}({call['args']}) -> {message.content}"
+    if found["source"] is None:
         results.add_error(line)
     else:
         results.notes.append(line)
@@ -77,35 +97,82 @@ def execute_call(call: ToolCall, results: SearchResults) -> ToolMessage:
     return message
 
 
-def run_searches(llm: Runnable, plan: SearchPlan) -> SearchResults:
-    """Let the model search until it stops or reaches the call limit."""
+def handle_call(call: ToolCall, results: SearchResults, plan: SearchPlan) -> ToolMessage:
+    """Run a tool call, unless it searches for anything but the plan's next title."""
+    expected = plan.title_variants[results.titles_tried]
+    title = str(call["args"].get("what", ""))
+    if call["name"] != search_jobs.name or clean(title) == clean(expected):
+        return execute_call(call, results)
+    results.mistakes += 1
+    results.notes.append(f"search for {title!r} not run, because {expected!r} is next")
+    text = f"Error: not run. Search the titles in order; the next one is {expected!r}"
+    return ToolMessage(text, tool_call_id=call["id"])
+
+
+def stop_reason(results: SearchResults, plan: SearchPlan, posting_count: int) -> str | None:
+    """Return why no further search may run, or None if one may."""
+    if posting_count >= plan.target_count:
+        return f"{posting_count} postings reach the target of {plan.target_count}"
+    if results.api_calls >= MAX_API_CALLS:
+        return f"limit of {MAX_API_CALLS} API calls reached"
+    if results.titles_tried >= len(plan.title_variants):
+        return "every title was searched"
+    if results.mistakes >= MAX_MISTAKES:
+        return f"the model made {MAX_MISTAKES} unusable replies or calls"
+    return None
+
+
+def ask_to_continue(results: SearchResults, plan: SearchPlan, posting_count: int) -> HumanMessage:
+    """Tell a model that stopped too early which title to search next."""
+    results.mistakes += 1
+    title = plan.title_variants[results.titles_tried]
+    progress = f"only {posting_count} of {plan.target_count} postings are usable"
+    results.notes.append(f"the model stopped early, but {progress}; asked for {title!r}")
+    return HumanMessage(f"Do not stop yet: {progress}. Search the next title: {title!r}")
+
+
+def run_searches(
+    llm: Runnable, plan: SearchPlan, count_postings: Callable[[list[Any]], int]
+) -> SearchResults:
+    """Let the model search the plan's titles in order until a limit is reached.
+
+    count_postings returns how many usable postings there are, given the raw results so far.
+    """
     results = SearchResults()
     llm_with_tools = llm.bind_tools([search_jobs])
     messages = [
         SystemMessage(FETCH_PROMPT),
         HumanMessage(f"Search plan: {plan.model_dump_json()}"),
     ]
-    calls_made = 0
-    while calls_made < MAX_SEARCH_CALLS:
+    reason = stop_reason(results, plan, count_postings([]))
+    while reason is None:
         try:
             reply = llm_with_tools.invoke(messages)
         # Postings from earlier calls are still useful, so keep them. Only the error
         # type is recorded, because the message could contain request details.
         except Exception as error:
             results.add_error(f"the LLM call failed ({type(error).__name__})")
-            break
+            return results
         if not reply.tool_calls:
-            break
-        allowed = reply.tool_calls[: MAX_SEARCH_CALLS - calls_made]
-        skipped = len(reply.tool_calls) - len(allowed)
-        if skipped:
-            results.notes.append(f"call limit reached, {skipped} calls skipped")
+            # The model sees only the raw result counts, so it cannot judge what is enough.
+            # Its reply is left out, because it may be empty, which some APIs reject.
+            posting_count = count_postings(results.raw_jobs)
+            messages.append(ask_to_continue(results, plan, posting_count))
+            reason = stop_reason(results, plan, posting_count)
+            continue
         messages.append(reply)
-        messages.extend(execute_call(call, results) for call in allowed)
-        # Bad calls count too; otherwise a model repeating one would loop forever.
-        calls_made += len(allowed)
-    if calls_made == 0 and not results.errors:
-        results.add_error("the model made no search calls")
+        for position, call in enumerate(reply.tool_calls):
+            messages.append(handle_call(call, results, plan))
+            # Checked after every call, because one reply can ask for several searches.
+            reason = stop_reason(results, plan, count_postings(results.raw_jobs))
+            if reason:
+                skipped = len(reply.tool_calls) - position - 1
+                if skipped:
+                    results.notes.append(f"{skipped} requested calls skipped")
+                break
+    results.notes.append(f"searching stopped: {reason}")
+    if not results.calls:
+        results.add_error("the model made no usable search calls")
     return results
 
 
@@ -130,6 +197,13 @@ def parse_postings(raw_jobs: list[Any]) -> tuple[list[Posting], int]:
         except (ValidationError, AttributeError, TypeError):
             continue
     return postings, len(raw_jobs) - len(postings)
+
+
+def filter_recent(postings: list[Posting], max_days_old: int, now: datetime) -> list[Posting]:
+    """Keep postings created at most max_days_old days ago."""
+    # Adzuna gets the same limit, but saved responses can be old or recorded without it.
+    oldest_allowed = now - timedelta(days=max_days_old)
+    return [posting for posting in postings if posting.created >= oldest_allowed]
 
 
 def clean(text: str | None) -> str:

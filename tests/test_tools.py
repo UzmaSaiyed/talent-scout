@@ -118,7 +118,7 @@ def test_gives_up_after_three_retries_with_backoff(online, failure):
     get = online(*[failure] * 4)
     message = search()
     assert message.content.startswith("Error: Adzuna")
-    assert message.artifact is None
+    assert message.artifact == tools.failed_search(used_api=True)
     assert get.call_count == 4
     assert [call.args[0] for call in tools.time.sleep.call_args_list] == [2, 4, 8]
 
@@ -188,11 +188,41 @@ def test_unusable_country_is_an_error(country, text):
     assert text in search(country=country).content
 
 
+@pytest.mark.parametrize("outcome", [(200, {"results": []}), (401, {}), (200, {}), (200, [])])
+def test_search_that_reached_adzuna_used_the_api(online, outcome):
+    online(outcome)
+    assert search().artifact["used_api"] is True
+
+
+def test_saved_results_do_not_use_the_api(online, monkeypatch):
+    online((200, {"results": []}))
+    search()
+    assert (search().artifact["source"], search().artifact["used_api"]) == ("cache", False)
+    monkeypatch.setenv("ADZUNA_OFFLINE", "1")
+    fixture = search(max_days_old=60).artifact
+    assert (fixture["source"], fixture["used_api"]) == ("fixture", False)
+
+
+def test_search_that_failed_before_the_request_did_not_use_the_api(online, monkeypatch):
+    online()
+    monkeypatch.setenv("ADZUNA_OFFLINE", "1")
+    assert search(what="nurse").artifact == tools.failed_search(used_api=False)
+    monkeypatch.setenv("ADZUNA_OFFLINE", "0")
+    assert search(country="ae").artifact == tools.failed_search(used_api=False)
+    monkeypatch.setenv("ADZUNA_APP_KEY", "")
+    assert search().artifact == tools.failed_search(used_api=False)
+
+
 def test_bad_arguments_are_explained_to_the_model():
     message = search(max_days_old="soon")
     assert message.content.startswith("Error: invalid arguments (max_days_old:")
+    # Tells run_searches that no search ran.
+    assert message.artifact is None
 
 
 def test_unexpected_exception_becomes_an_error(monkeypatch):
     monkeypatch.setattr(tools, "read_cache", Mock(side_effect=RuntimeError("fake-key")))
-    assert search().content == "Error: search failed (RuntimeError)"
+    message = search()
+    assert message.content == "Error: search failed (RuntimeError)"
+    # Unknown, so counted as used to be safe.
+    assert message.artifact["used_api"] is True

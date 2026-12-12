@@ -5,17 +5,24 @@ import pytest
 from src.fetch import parse_postings
 from src.state import Posting
 from src.stats import (
+    NO_DOMINANT_EMPLOYER,
     COUNTRY_CURRENCY,
     SIZE_LIMITS,
     confidence,
     detect_period,
     discloses_salary,
     normalize_salary,
+    pay_confidence_reason,
     pay_is_consistent,
+    pay_spread,
     period_next_to_amount,
     recency,
     salary_summary,
+    share_confidence_reason,
+    share_interval,
     share_is_consistent,
+    share_margin,
+    size_reason,
     top_employers,
 )
 from src.tools import SUPPORTED_COUNTRIES
@@ -39,17 +46,17 @@ def job(low=None, high=None, **changes):
 
 
 def test_summary_without_postings():
-    expected = NO_PAY | {"n_with_salary": 0, "disclosure_share": None}
+    expected = NO_PAY | {"n_with_salary": 0, "n_missing_end": 0, "disclosure_share": None}
     assert salary_summary([], "USD") == expected
 
 
 def test_summary_without_salaries():
-    expected = NO_PAY | {"n_with_salary": 0, "disclosure_share": 0}
+    expected = NO_PAY | {"n_with_salary": 0, "n_missing_end": 0, "disclosure_share": 0}
     assert salary_summary([job()] * 5, "USD") == expected
 
 
 def test_summary_of_one_posting():
-    expected = NO_PAY | {"n_with_salary": 1, "disclosure_share": 1}
+    expected = NO_PAY | {"n_with_salary": 1, "n_missing_end": 0, "disclosure_share": 1}
     assert salary_summary([job(50_000, 70_000)], "USD") == expected
 
 
@@ -65,6 +72,7 @@ def test_summary_of_hourly_pay_only():
         "p25": 25 * 2080,
         "p75": 35 * 2080,
         "n_with_salary": 3,
+        "n_missing_end": 0,
         "disclosure_share": 1,
     }
 
@@ -90,6 +98,7 @@ def test_summary_of_fixture(adzuna_response):
     summary = salary_summary(postings, "INR")
     # 26 of 50 give a salary, but 5 of those have 0 as their minimum.
     assert (summary["n_with_salary"], summary["disclosure_share"]) == (21, 0.52)
+    assert summary["n_missing_end"] == 5
     assert summary["p25"] < summary["median"] < summary["p75"]
 
 
@@ -100,6 +109,12 @@ def test_summary_of_fixture(adzuna_response):
 def test_salary_with_an_end_missing_has_no_midpoint(low, high, disclosed):
     assert normalize_salary(job(low, high), "INR") is None
     assert discloses_salary(job(low, high)) is disclosed
+    assert salary_summary([job(low, high)], "INR")["n_missing_end"] == int(disclosed)
+
+
+def test_predicted_salary_is_not_counted_as_missing_an_end():
+    predicted = job(0, 500_000, salary_is_predicted=True)
+    assert salary_summary([predicted], "INR")["n_missing_end"] == 0
 
 
 def test_normalize_salary_needs_a_known_currency():
@@ -195,7 +210,21 @@ def test_top_employers_groups_spellings_and_skips_unnamed():
         {"company": "Beta", "count": 1},
     ]
     assert len(top_employers(postings)) == 3
-    assert top_employers([]) == []
+
+
+@pytest.mark.parametrize(
+    "names, expected",
+    [
+        (["Zeta"], NO_DOMINANT_EMPLOYER),
+        (["Zeta", "Acme", None, None], NO_DOMINANT_EMPLOYER),
+        (["Zeta", "Zeta"], [{"company": "Zeta", "count": 2}]),
+        # Nobody is named, which is missing data rather than an even spread.
+        ([None, " "], []),
+        ([], []),
+    ],
+)
+def test_top_employers_flags_when_none_has_two_postings(names, expected):
+    assert top_employers([job(company=name) for name in names]) == expected
 
 
 @pytest.mark.parametrize(
@@ -208,7 +237,14 @@ def test_pay_is_consistent(p25, median, p75, expected):
 
 @pytest.mark.parametrize(
     "share, n, expected",
-    [(0.5, 42, False), (0.5, 43, True), (0.1, 30, True), (None, 0, False), (0.5, 0, False)],
+    [
+        (0.5, 38, False),
+        (0.5, 39, True),
+        (0.1, 30, True),
+        (1, 3, False),  # all of 3 postings prove little; the normal margin would be 0
+        (None, 0, False),
+        (0.5, 0, False),
+    ],
 )
 def test_share_is_consistent(share, n, expected):
     assert share_is_consistent(share, n) is expected
@@ -227,3 +263,68 @@ def test_share_is_consistent(share, n, expected):
 )
 def test_confidence(n, consistent, expected):
     assert confidence(n, consistent) == expected
+
+
+def test_pay_spread_and_share_margin():
+    assert pay_spread({"p25": 75, "median": 100, "p75": 125}) == 0.5
+    assert pay_spread(NO_PAY) is None
+    assert share_margin(0.5, 100) == pytest.approx(0.0962, abs=1e-4)
+    assert share_margin(1, 30) == pytest.approx(0.0568, abs=1e-4)
+    assert share_margin(None, 0) is None
+
+
+@pytest.mark.parametrize(
+    "share, n, low, high",
+    [(0, 30, 0, 0.1135), (1, 30, 0.8865, 1), (0.5, 100, 0.4038, 0.5962), (0.1, 30, 0.0346, 0.2562)],
+)
+def test_share_interval(share, n, low, high):
+    assert share_interval(share, n) == pytest.approx((low, high), abs=1e-4)
+
+
+@pytest.mark.parametrize("share", [0, 1])
+def test_share_interval_stays_between_0_and_1(share):
+    for n in range(1, 200):
+        low, high = share_interval(share, n)
+        assert 0 <= low < high <= 1
+
+
+@pytest.mark.parametrize("share, n", [(None, 0), (None, 5), (0.5, 0)])
+def test_share_interval_without_data(share, n):
+    assert share_interval(share, n) is None
+
+
+@pytest.mark.parametrize(
+    "n, expected",
+    [
+        (9, "9 jobs, fewer than the 10 needed for Medium"),
+        (10, "10 jobs, fewer than the 30 needed for High"),
+        (30, "30 jobs, enough for High"),
+    ],
+)
+def test_size_reason(n, expected):
+    assert size_reason(n, "jobs") == expected
+
+
+@pytest.mark.parametrize(
+    "pay, n, expected",
+    [
+        (NO_PAY, 2, "too few for a median"),
+        ({"p25": 75, "median": 100, "p75": 125}, 30, "IQR/median is 0.500, within the 0.5 limit"),
+        ({"p25": 50, "median": 100, "p75": 130}, 30, "IQR/median is 0.800, above the 0.5 limit"),
+    ],
+)
+def test_pay_confidence_reason(pay, n, expected):
+    assert pay_confidence_reason(pay | {"n_with_salary": n}).endswith(expected)
+
+
+@pytest.mark.parametrize(
+    "share, n, expected",
+    [
+        (None, 0, "no share to rate"),
+        (0.5, 30, "interval is 33.2% to 66.8%, half-width 16.8 points, above the 15 limit"),
+        (0.5, 100, "interval is 40.4% to 59.6%, half-width 9.6 points, within the 15 limit"),
+        (1, 44, "interval is 92.0% to 100.0%, half-width 4.0 points, within the 15 limit"),
+    ],
+)
+def test_share_confidence_reason(share, n, expected):
+    assert share_confidence_reason(share, n).endswith(expected)

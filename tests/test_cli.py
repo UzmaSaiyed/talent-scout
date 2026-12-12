@@ -1,12 +1,22 @@
 import json
+from datetime import timedelta
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from src import cli
 from src.clarity import ClarityCheck
 from src.graph import build_graph
 from src.state import HiringRequest, Posting
-from tests.conftest import FIXTURE_ARGS, search_reply
+from src.stats import NO_DOMINANT_EMPLOYER, recency, salary_summary
+from tests.conftest import (
+    FIXTURE_ARGS,
+    NOW,
+    cache_jobs,
+    make_recent,
+    search_reply,
+    skills_llm,
+)
 
 CLEAR = ClarityCheck(
     is_clear=True, reasons=["ok"], request=HiringRequest(role="Civil Engineer", location="Texas")
@@ -35,14 +45,15 @@ def test_ask_user_returns_answers_in_order(monkeypatch):
     assert cli.ask_user(["Which discipline?", "Which city?"]) == ["Civil", "Austin"]
 
 
-def test_run_agent_resumes_and_stops_before_analysis(monkeypatch, mock_llm):
+def test_run_agent_resumes_and_stops_before_brief(monkeypatch, mock_llm):
     mock_llm(UNCLEAR, CLEAR)
     answer_with(monkeypatch, "Civil", "All of Texas")
     state = cli.run_agent(build_graph(), "Engineer, Texas")
     assert state["clarification_answers"] == ["Civil", "All of Texas"]
     assert state["request"] == CLEAR.request
-    assert state["fetch_attempts"] == 2
-    assert "analysis" not in state
+    assert state["fetch_attempts"] == 3
+    assert state["stats"]["demand"]["sample_size"] == 0
+    assert "brief" not in state
 
 
 def test_main_prints_request_without_asking(monkeypatch, mock_llm, capsys):
@@ -74,17 +85,18 @@ def test_main_exits_cleanly_when_cancelled(monkeypatch, mock_llm, capsys, error)
     assert "Cancelled" in capsys.readouterr().out
 
 
-def test_main_prints_search_report(mock_llm, capsys):
+def test_main_prints_search_report(mock_llm, adzuna_response, capsys):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
     assert cli.main(["Data Analyst, Bangalore"]) == 0
     output = capsys.readouterr().out
     assert "\nSearch plan:\n" in output and '"max_days_old": 30' in output
     assert (
         "- [attempt 1] search_jobs(what='Data Analyst', where='Bangalore', country='in', "
-        "max_days_old=30) -> fixture, 50 results"
+        "max_days_old=30) -> cache, 50 results"
     ) in output
     assert "Fetch attempts: 1\n" in output
-    assert "before dedupe and relevance filter: 50\nPostings after: 44\n" in output
+    assert "before age filter, relevance filter and dedupe: 50\nPostings after: 44\n" in output
     assert (
         "- Data Analyst | Rentomojo | salary: 800,000–1,000,000 | salary_is_predicted: False"
     ) in output
@@ -93,15 +105,120 @@ def test_main_prints_search_report(mock_llm, capsys):
     assert "Run notes" not in output
 
 
+def test_main_prints_stats_after_postings(mock_llm, adzuna_response, capsys):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]), total=632)
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    cli.main(["Data Analyst, Bangalore"])
+    stats = capsys.readouterr().out.split("First 5 postings:\n")[1]
+    assert "Market total on Adzuna: 632 (largest search: what='Data Analyst', " in stats
+    assert (
+        "Salary (annual):\n- median: INR 850,000\n- p25: INR 612,500\n- p75: INR 1,300,000\n"
+        "- n_with_salary: 18\n- disclosure_share: 52%\n- excluded (zero or missing end): 5\n"
+    ) in stats
+    assert "- newest: 2026-12-12\n- oldest: 2026-11-13\n" in stats
+    assert "Top 5 employers:\n- no dominant employer (none has more than 1 posting)\n" in stats
+    assert "- salary: Medium (18 usable salaries, fewer than the 30 needed for High; " in stats
+    assert "- disclosure_share: High (44 postings, enough for High; " in stats
+
+
+def test_main_prints_top_skills(mock_llm, adzuna_response, capsys):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
+    cli.main(["Data Analyst, Bangalore"])
+    assert (
+        "Top skills (from 44 of 44 postings):\n"
+        "- sql: 44 (100%) | High (44 postings, enough for High; 95% Wilson interval is "
+    ) in capsys.readouterr().out
+
+
+def test_main_shows_skipped_batches(mock_llm, adzuna_response, capsys):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
+    failing = skills_llm(lambda posting: 1 / 0)
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)], extractor=failing)
+    assert cli.main(["Data Analyst, Bangalore"]) == 0
+    output = capsys.readouterr().out
+    assert "Top skills (from 0 of 44 postings):\n- none" in output
+    problems = output.split("Problems:\n")[1]
+    assert "batch 1: " in problems and "skipped 25 postings" in problems
+    assert "batch 2: " in problems and "skipped 19 postings" in problems
+
+
+def test_format_skill():
+    item = {"skill": "sql", "count": 3, "share": 0.25, "confidence": "Medium"}
+    item["confidence_reason"] = "why"
+    assert cli.format_skill(item) == "sql: 3 (25%) | Medium (why)"
+
+
+def test_main_prints_stats_without_postings(mock_llm, capsys):
+    mock_llm(CLEAR)
+    assert cli.main(["Data Analyst, Bangalore"]) == 0
+    output = capsys.readouterr().out
+    assert "Market total on Adzuna: unknown" in output
+    assert "- median: not enough data" in output
+    assert "- disclosure_share: unknown" in output
+    assert "- last 7 days: 0\n" in output and "- newest: none" in output
+    assert "Top 5 employers:\n- none" in output
+    assert "- salary: Low (0 usable salaries" in output
+
+
+def test_print_stats_shows_recency_windows(capsys):
+    postings = [Posting(id="1", title="A", created=NOW, description="", redirect_url="x")]
+    salary = salary_summary(postings, "USD") | {
+        "currency": "USD",
+        "confidence": "Low",
+        "confidence_reason": "a",
+        "disclosure_confidence": "Low",
+        "disclosure_confidence_reason": "b",
+    }
+    cli.print_stats(
+        {
+            "demand": {"market_total_count": None, "search": None, "sample_size": 1},
+            "salary": salary,
+            "recency": recency(postings, NOW + timedelta(days=10)),
+            "top_employers": [{"company": "Acme", "count": 1}],
+        }
+    )
+    output = capsys.readouterr().out
+    assert "- last 7 days: 0\n- last 14 days: 1\n- last 30 days: 1\n" in output
+    assert "- Acme: 1" in output
+    assert "- salary: Low (a)\n- disclosure_share: Low (b)" in output
+
+
+@pytest.mark.parametrize(
+    "top, expected",
+    [
+        (NO_DOMINANT_EMPLOYER, ["no dominant employer (none has more than 1 posting)"]),
+        ([{"company": "Acme", "count": 2}], ["Acme: 2"]),
+        ([], []),
+    ],
+)
+def test_format_employers(top, expected):
+    assert cli.format_employers(top) == expected
+
+
+@pytest.mark.parametrize(
+    "value, currency, expected", [(1234.4, "USD", "USD 1,234"), (None, None, "not enough data")]
+)
+def test_format_amount(value, currency, expected):
+    assert cli.format_amount(value, currency) == expected
+
+
 def test_main_shows_widened_plan_and_problems(mock_llm, capsys):
-    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS | {"what": "unsaved"})])
+    mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS | {"where": "unsaved"})])
     cli.main(["Data Analyst, Bangalore"])
     output = capsys.readouterr().out
-    assert "Search plan (widened after attempt 1):" in output
+    assert "Search plan (widened 2 times):" in output
     assert "max_days_old=30) -> failed" in output
-    assert "Fetch attempts: 2\n" in output
+    assert "Fetch attempts: 3\n" in output
     assert "First 5 postings:\n- none" in output
     assert "Problems:\n" in output and "offline mode is on" in output
+
+
+def test_main_says_when_the_plan_was_widened_once(mock_llm, adzuna_response, capsys):
+    cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
+    mock_llm(CLEAR, searches=[*[AIMessage("done")] * 3, search_reply(FIXTURE_ARGS)])
+    cli.main(["Data Analyst, Bangalore"])
+    assert "Search plan (widened 1 time):" in capsys.readouterr().out
 
 
 def test_main_verbose_prints_run_notes(mock_llm, capsys):
@@ -110,6 +227,7 @@ def test_main_verbose_prints_run_notes(mock_llm, capsys):
     notes = capsys.readouterr().out.split("Run notes:\n")[1]
     assert "- intake: request received" in notes
     assert "- fetch_postings: attempt 1:" in notes
+    assert "- fetch_postings: API calls: 0 in attempt 1, 0 in this run" in notes
 
 
 @pytest.mark.parametrize(

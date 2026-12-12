@@ -33,6 +33,10 @@ class SearchError(Exception):
     """A search failure whose message is safe to show to the model and the user."""
 
 
+class ApiError(SearchError):
+    """A failure after a request was sent, so the search still used the API quota."""
+
+
 def normalise_params(
     what: str, where: str, country: str, max_days_old: int, page: int
 ) -> dict[str, Any]:
@@ -115,16 +119,16 @@ def request_with_retry(url: str, query: dict[str, Any]) -> httpx.Response:
         except httpx.TimeoutException:
             problem = "Adzuna timed out"
         except httpx.HTTPError as error:
-            raise SearchError(f"could not reach Adzuna ({type(error).__name__})") from None
+            raise ApiError(f"could not reach Adzuna ({type(error).__name__})") from None
         else:
             if response.is_success:
                 return response
             problem = f"Adzuna returned HTTP {response.status_code}"
             if response.status_code != 429 and response.status_code < 500:
-                raise SearchError(problem)
+                raise ApiError(problem)
         if delay is not None:
             time.sleep(delay)
-    raise SearchError(f"{problem} (gave up after {len(RETRY_DELAYS_SECONDS)} retries)")
+    raise ApiError(f"{problem} (gave up after {len(RETRY_DELAYS_SECONDS)} retries)")
 
 
 def fetch_from_api(params: dict[str, Any]) -> dict:
@@ -142,9 +146,9 @@ def fetch_from_api(params: dict[str, Any]) -> dict:
     try:
         data = request_with_retry(url, query).json()
     except ValueError:
-        raise SearchError("Adzuna sent a response that is not JSON") from None
+        raise ApiError("Adzuna sent a response that is not JSON") from None
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-        raise SearchError("Adzuna sent a response without a results list")
+        raise ApiError("Adzuna sent a response without a results list")
     for job in data["results"]:
         # These links carry our app ID and end up in the brief.
         if isinstance(job, dict) and isinstance(job.get("redirect_url"), str):
@@ -167,12 +171,17 @@ def find_jobs(params: dict[str, Any]) -> tuple[dict, str]:
     return response, "API"
 
 
+def failed_search(used_api: bool) -> dict[str, Any]:
+    """Return the artifact of a search that gave no results."""
+    return {"source": None, "results": [], "total": None, "used_api": used_api}
+
+
 # The model reads only the summary. The postings travel in the artifact, because
 # 50 of them per call would fill the prompt.
 @tool(response_format="content_and_artifact")
 def search_jobs(
     what: str, where: str, country: str, max_days_old: int, page: int = 1
-) -> tuple[str, dict | None]:
+) -> tuple[str, dict[str, Any]]:
     """Search Adzuna job postings. Returns up to 50 postings per page.
 
     Args:
@@ -187,11 +196,12 @@ def search_jobs(
         params = normalise_params(what, where, country, max_days_old, page)
         response, source = find_jobs(params)
     except SearchError as error:
-        return f"Error: {error}", None
+        return f"Error: {error}", failed_search(used_api=isinstance(error, ApiError))
     # Returned rather than raised, so one bad search cannot end the whole run.
     # Only the type is shown, because the message could contain anything.
     except Exception as error:
-        return f"Error: search failed ({type(error).__name__})", None
+        # It may have happened after a request, so count it rather than exceed the limit.
+        return f"Error: search failed ({type(error).__name__})", failed_search(used_api=True)
     total = response.get("count", "unknown")
     detail = "fixture, age limit not applied" if source == "fixture" else source
     summary = f"{len(response['results'])} postings on page {page} of {total} matches ({detail})"
@@ -201,6 +211,7 @@ def search_jobs(
         "source": source,
         "results": response["results"],
         "total": count if isinstance(count, int) else None,
+        "used_api": source == "API",
     }
 
 
