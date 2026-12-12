@@ -1,4 +1,4 @@
-"""The agent graph. Nodes are stubs for now: no LLM or Adzuna calls.
+"""The agent graph. Nodes from plan_search onward are still stubs.
 
 Print the diagram with: python -m src.graph
 """
@@ -9,33 +9,65 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import interrupt
 
+from src.clarity import ClarityCheck, build_messages, merge_requests
+from src.llm import get_llm
 from src.state import AgentState, HiringRequest, Posting, SearchPlan
 
 # One normal fetch plus one broader one, to limit API use and waiting time.
 MAX_FETCH_ATTEMPTS = 2
+# After this many rounds of questions, carry on with what we know.
+MAX_CLARIFICATION_ROUNDS = 2
 
 
 def intake(state: AgentState) -> AgentState:
-    """Stub: accept the request."""
-    # Reset, or a second request on the same thread would start with no attempts left.
-    return {"fetch_attempts": 0, "run_notes": ["intake: request received"]}
+    """Set every per-request field to its starting value."""
+    # Without this, a second request on the same thread would inherit the first one's
+    # details and have no question rounds or fetch attempts left.
+    return {
+        "request": HiringRequest(),
+        "clarification_questions": [],
+        "clarification_answers": [],
+        "clarification_rounds": 0,
+        "fetch_attempts": 0,
+        "run_notes": ["intake: request received"],
+    }
 
 
 def assess_clarity(state: AgentState) -> AgentState:
-    """Stub: only a missing role needs clarification."""
-    unclear = not state["request"].role
+    """Ask the LLM whether the request is clear, and collect the details given."""
+    llm = get_llm().with_structured_output(ClarityCheck)
+    check = llm.invoke(build_messages(state))
+    request = merge_requests(state["request"], check.request)
+    reasons = "; ".join(check.reasons)
+    notes = [f"assess_clarity: is_clear={check.is_clear} ({reasons})"]
+    # Recorded here because routing functions cannot change the state.
+    if not check.is_clear and state["clarification_rounds"] >= MAX_CLARIFICATION_ROUNDS:
+        details = request.model_dump_json(exclude_none=True)
+        notes.append(
+            f"assumption: still unclear after {MAX_CLARIFICATION_ROUNDS} rounds "
+            f"({reasons}); continuing with {details}"
+        )
     return {
-        "needs_clarification": unclear,
-        "clarification_questions": ["Which role are you hiring for?"] if unclear else [],
-        "run_notes": [f"assess_clarity: needs_clarification={unclear}"],
+        "request": request,
+        "needs_clarification": not check.is_clear,
+        "clarification_questions": check.questions,
+        "run_notes": notes,
     }
 
 
 def clarify(state: AgentState) -> AgentState:
-    """Stub: placeholder answers. The real node will pause with interrupt()."""
-    answers = ["stub answer" for _ in state["clarification_questions"]]
-    return {"clarification_answers": answers, "run_notes": ["clarify: stub answers used"]}
+    """Pause for the user's answers, then store them."""
+    # Must stay first: the whole node runs again on resume, so anything above this
+    # line would happen twice.
+    answers = interrupt(state["clarification_questions"])
+    rounds = state["clarification_rounds"] + 1
+    return {
+        "clarification_answers": answers,
+        "clarification_rounds": rounds,
+        "run_notes": [f"clarify: round {rounds} answers: {answers}"],
+    }
 
 
 def plan_search(state: AgentState) -> AgentState:
@@ -81,8 +113,11 @@ def write_brief(state: AgentState) -> AgentState:
 
 
 def route_after_clarity(state: AgentState) -> Literal["clarify", "plan_search"]:
-    """Ask the user only when the request is unclear."""
-    return "clarify" if state["needs_clarification"] else "plan_search"
+    """Ask the user when the request is unclear and a round is left."""
+    rounds_left = state["clarification_rounds"] < MAX_CLARIFICATION_ROUNDS
+    if state["needs_clarification"] and rounds_left:
+        return "clarify"
+    return "plan_search"
 
 
 def route_after_fetch(state: AgentState) -> Literal["broaden", "analyse"]:
@@ -111,7 +146,8 @@ def build_graph() -> CompiledStateGraph:
     graph.add_edge(START, "intake")
     graph.add_edge("intake", "assess_clarity")
     graph.add_conditional_edges("assess_clarity", route_after_clarity)
-    graph.add_edge("clarify", "plan_search")
+    # Check again, because the answers may still be too vague.
+    graph.add_edge("clarify", "assess_clarity")
     graph.add_edge("plan_search", "fetch_postings")
     graph.add_conditional_edges("fetch_postings", route_after_fetch)
     graph.add_edge("broaden", "fetch_postings")

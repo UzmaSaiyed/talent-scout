@@ -65,11 +65,13 @@ class Posting(BaseModel):
     redirect_url: str
 
 
-# total=False because a run starts with only the request and nodes fill in the rest.
+# total=False because a run starts with only raw_request and nodes fill in the rest.
 class AgentState(TypedDict, total=False):
     """State passed between nodes. A node returns only the fields it changes."""
 
-    # What the user wants to hire for.
+    # The user's own words. Runs start from this, and it is never changed.
+    raw_request: str
+    # Details taken from raw_request and the user's answers.
     request: HiringRequest
     # True if the request is too vague to search; decides the first branch.
     needs_clarification: bool
@@ -77,6 +79,8 @@ class AgentState(TypedDict, total=False):
     clarification_questions: list[str]
     # The user's answers, in the same order as the questions.
     clarification_answers: list[str]
+    # Number of question rounds completed; stops us from questioning the user forever.
+    clarification_rounds: int
     # Current search settings; broadening replaces them.
     search_plan: SearchPlan
     # Postings found so far. Each fetch replaces the list, so it must return all of them.

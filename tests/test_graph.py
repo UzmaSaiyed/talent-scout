@@ -1,5 +1,7 @@
 import pytest
+from langgraph.types import Command
 
+from src.clarity import ClarityCheck
 from src.graph import build_graph, print_mermaid, route_after_clarity, route_after_fetch
 from src.state import HiringRequest, Posting, SearchPlan
 
@@ -14,15 +16,31 @@ POSTING = Posting(
 )
 
 
+CLEAR = ClarityCheck(
+    is_clear=True,
+    reasons=["Specific role and city"],
+    request=HiringRequest(role="Data Analyst", location="Bangalore"),
+)
+UNCLEAR = ClarityCheck(
+    is_clear=False,
+    questions=["Which discipline?", "Whole state or a city?"],
+    reasons=["Discipline unknown"],
+    request=HiringRequest(role="Engineer", location="Texas"),
+)
+
+
 def visited(state):
     """Return the node names from the run notes, in order."""
     return [note.split(":")[0] for note in state["run_notes"]]
 
 
-def test_clear_request_reaches_end_after_broadening_once():
+def test_clear_request_never_pauses_and_reaches_end(mock_llm):
+    mock_llm(CLEAR)
     graph = build_graph()
-    state = graph.invoke({"request": HiringRequest(role="data analyst")}, CONFIG)
+    state = graph.invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert "__interrupt__" not in state
     assert graph.get_state(CONFIG).next == ()
+    assert state["request"] == HiringRequest(role="Data Analyst", location="Bangalore")
     assert visited(state) == [
         "intake",
         "assess_clarity",
@@ -37,26 +55,74 @@ def test_clear_request_reaches_end_after_broadening_once():
     assert state["brief"]
 
 
-def test_unclear_request_is_clarified_and_reaches_end():
+def test_unclear_request_pauses_then_resumes_with_answers(mock_llm):
+    resolved = ClarityCheck(
+        is_clear=True, reasons=["specific"], request=HiringRequest(role="Civil Engineer")
+    )
+    llm = mock_llm(UNCLEAR, resolved)
     graph = build_graph()
-    state = graph.invoke({"request": HiringRequest()}, CONFIG)
+
+    paused = graph.invoke({"raw_request": "Engineer, Texas"}, CONFIG)
+    assert paused["__interrupt__"][0].value == UNCLEAR.questions
+    assert graph.get_state(CONFIG).next == ("clarify",)
+
+    answers = ["Civil", "Whole state"]
+    state = graph.invoke(Command(resume=answers), CONFIG)
     assert graph.get_state(CONFIG).next == ()
-    assert visited(state)[:4] == ["intake", "assess_clarity", "clarify", "plan_search"]
-    assert len(state["clarification_answers"]) == len(state["clarification_questions"]) == 1
-    assert state["brief"]
+    assert state["clarification_answers"] == answers
+    assert state["clarification_rounds"] == 1
+    # The location comes from the first check and must survive the second.
+    assert state["request"] == HiringRequest(role="Civil Engineer", location="Texas")
+    # The node ran twice, but must leave only one note.
+    assert visited(state).count("clarify") == 1
+    second_prompt = llm.invoke.call_args_list[1].args[0][-1].content
+    assert all(answer in second_prompt for answer in answers)
+    assert not any(note.startswith("assumption") for note in state["run_notes"])
 
 
-def test_second_request_on_same_thread_gets_fresh_attempts():
+def test_vague_answers_twice_continue_with_assumption(mock_llm):
+    llm = mock_llm(UNCLEAR, UNCLEAR, UNCLEAR)
     graph = build_graph()
-    graph.invoke({"request": HiringRequest(role="data analyst")}, CONFIG)
-    state = graph.invoke({"request": HiringRequest(role="data engineer")}, CONFIG)
+    state = graph.invoke({"raw_request": "Engineer, Texas"}, CONFIG)
+    for _ in range(2):
+        assert "__interrupt__" in state
+        state = graph.invoke(Command(resume=["not sure", "anywhere"]), CONFIG)
+    assert "__interrupt__" not in state
+    assert graph.get_state(CONFIG).next == ()
+    assert llm.invoke.call_count == 3
+    assert state["clarification_rounds"] == 2
+    assumptions = [note for note in state["run_notes"] if note.startswith("assumption")]
+    assert len(assumptions) == 1
+    assert "Texas" in assumptions[0]
+
+
+def test_second_request_on_same_thread_starts_clean(mock_llm):
+    resolved = ClarityCheck(is_clear=True, reasons=["ok"], request=HiringRequest(remote=True))
+    other = ClarityCheck(is_clear=True, reasons=["ok"], request=HiringRequest(role="Nurse"))
+    mock_llm(UNCLEAR, resolved, other)
+    graph = build_graph()
+    graph.invoke({"raw_request": "Engineer, Texas"}, CONFIG)
+    graph.invoke(Command(resume=["Civil", "All"]), CONFIG)
+    state = graph.invoke({"raw_request": "Nurse"}, CONFIG)
+    assert state["request"] == HiringRequest(role="Nurse")
+    assert state["clarification_rounds"] == 0
+    assert state["clarification_answers"] == []
     assert state["fetch_attempts"] == 2
-    assert visited(state).count("broaden") == 2
 
 
-@pytest.mark.parametrize("unclear, expected", [(True, "clarify"), (False, "plan_search")])
-def test_route_after_clarity(unclear, expected):
-    assert route_after_clarity({"needs_clarification": unclear}) == expected
+@pytest.mark.parametrize(
+    "unclear, rounds, expected",
+    [
+        (False, 0, "plan_search"),
+        (True, 0, "clarify"),
+        (True, 1, "clarify"),
+        (True, 2, "plan_search"),  # still unclear, but no rounds left
+        (False, 2, "plan_search"),
+    ],
+)
+def test_route_after_clarity(unclear, rounds, expected):
+    state = {"needs_clarification": unclear, "clarification_rounds": rounds}
+    assert route_after_clarity(state) == expected
 
 
 @pytest.mark.parametrize(
