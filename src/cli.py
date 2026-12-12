@@ -1,12 +1,14 @@
 """Run the agent from the terminal.
 
 Usage: python -m src.cli "Data Analyst, Bangalore" [--verbose] [--auto-approve]
+       [--save-sample NAME]
 Pauses for answers if the request is unclear, and for approval of the search plan.
 Prints the search, the postings, their skills and statistics, and then the brief, which is
-also saved in samples/.
+also saved in output/<slug>/, or in samples/<name>/ with --save-sample.
 """
 
 import argparse
+import re
 import sys
 from typing import Any
 from uuid import uuid4
@@ -49,12 +51,19 @@ def ask_plan(payload: dict[str, Any]) -> str:
 
 
 def run_agent(
-    graph: CompiledStateGraph, raw_request: str, auto_approve: bool = False
+    graph: CompiledStateGraph,
+    raw_request: str,
+    auto_approve: bool = False,
+    sample_name: str | None = None,
 ) -> AgentState:
     """Run the graph to the end, asking the user when it pauses."""
     # Resuming only works on the same thread, so every call shares this config.
     config = {
-        "configurable": {"thread_id": str(uuid4()), "require_plan_approval": not auto_approve}
+        "configurable": {
+            "thread_id": str(uuid4()),
+            "require_plan_approval": not auto_approve,
+            "sample_name": sample_name,
+        }
     }
     next_input: Any = {"raw_request": raw_request}
     while True:
@@ -211,6 +220,14 @@ def print_report(state: AgentState, verbose: bool) -> None:
         print_list("Run notes", state["run_notes"])
 
 
+def parse_sample_name(text: str) -> str:
+    """Check the folder name given with --save-sample."""
+    # Without slashes and dots, the name cannot point outside samples/.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", text):
+        raise argparse.ArgumentTypeError("use only letters, digits, hyphens and underscores")
+    return text
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse the arguments, run the agent, and print the result."""
     parser = argparse.ArgumentParser(description="Talent Market Scout")
@@ -221,13 +238,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--auto-approve", action="store_true", help="search without asking to approve the plan"
     )
+    parser.add_argument(
+        "--save-sample",
+        metavar="NAME",
+        type=parse_sample_name,
+        help="save the brief in samples/NAME/ instead of output/",
+    )
     args = parser.parse_args(argv)
 
     # Postings can hold characters that a Windows console encoding lacks, which would
     # otherwise crash the report.
     sys.stdout.reconfigure(errors="replace")
     try:
-        state = run_agent(build_graph(), args.request, args.auto_approve)
+        state = run_agent(build_graph(), args.request, args.auto_approve, args.save_sample)
     except (KeyboardInterrupt, EOFError):
         print("\nCancelled.")
         return 1

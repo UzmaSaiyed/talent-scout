@@ -405,7 +405,7 @@ def compute_stats(state: AgentState) -> AgentState:
     return {"stats": stats, "run_notes": [note]}
 
 
-def write_brief(state: AgentState) -> AgentState:
+def write_brief(state: AgentState, config: RunnableConfig) -> AgentState:
     """Let the LLM word the brief, put Python's numbers in, and save it."""
     llm_notes: list[str] = []
     problems: list[str] = []
@@ -422,7 +422,8 @@ def write_brief(state: AgentState) -> AgentState:
 
     folder = None
     try:
-        folder = save_brief(brief, state["request"])
+        sample_name = config.get("configurable", {}).get("sample_name")
+        folder = save_brief(brief, state["request"], sample_name)
     # The brief is still in the state, so the caller can show it.
     except OSError as error:
         problems.append(f"the brief could not be saved ({describe_error(error)})")
@@ -462,7 +463,8 @@ def route_after_fetch(state: AgentState) -> Literal["broaden", "analyse"]:
 def build_graph() -> CompiledStateGraph:
     """Connect the nodes and compile with in-memory checkpoints.
 
-    Set require_plan_approval to False in a run's "configurable" to skip the plan approval.
+    Set require_plan_approval to False in a run's "configurable" to skip the plan approval,
+    and sample_name to save the brief in samples/ instead of output/.
     """
     graph = StateGraph(AgentState)
     for node in (

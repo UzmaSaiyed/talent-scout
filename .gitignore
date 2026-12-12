@@ -1,6 +1,7 @@
 .env
 .venv/
 cache/
+output/
 *.pdf
 __pycache__/
 .pytest_cache/

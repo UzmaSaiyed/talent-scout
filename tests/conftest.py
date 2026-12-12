@@ -53,8 +53,16 @@ DEFAULT_DRAFT = MarketBrief(
 
 
 @pytest.fixture(autouse=True)
-def samples_dir(monkeypatch, tmp_path):
+def output_dir(monkeypatch, tmp_path):
     """Save briefs in a temporary folder instead of the repo."""
+    folder = tmp_path / "output"
+    monkeypatch.setattr("src.render.OUTPUT_DIR", folder)
+    return folder
+
+
+@pytest.fixture(autouse=True)
+def samples_dir(monkeypatch, tmp_path):
+    """Save samples in a temporary folder instead of the repo."""
     folder = tmp_path / "samples"
     monkeypatch.setattr("src.render.SAMPLES_DIR", folder)
     return folder

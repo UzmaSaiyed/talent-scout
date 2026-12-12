@@ -1,3 +1,4 @@
+import warnings
 from unittest.mock import Mock
 
 import httpx
@@ -287,3 +288,17 @@ def test_enable_cache_keeps_an_existing_cache(monkeypatch):
     cache = get_llm_cache()
     llm.enable_cache()
     assert cache is not None and get_llm_cache() is cache
+
+
+def test_cache_hit_hides_only_the_allowed_objects_warning(monkeypatch):
+    monkeypatch.setenv("LLM_CACHE", "1")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        llm.enable_cache()
+        fake_model(OK).invoke("hi")
+        second = fake_model()
+        assert second.invoke("hi").text == "hello" and not calls(second)
+        warnings.warn("something else", PendingDeprecationWarning)
+    messages = [str(item.message) for item in caught]
+    assert "something else" in messages
+    assert not any("allowed_objects" in message for message in messages)

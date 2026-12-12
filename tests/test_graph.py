@@ -263,7 +263,7 @@ def run_on_fixture(mock_llm, adzuna_response, **options):
     return build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
 
 
-def test_brief_has_python_numbers_and_is_saved(mock_llm, adzuna_response, samples_dir):
+def test_brief_has_python_numbers_and_is_saved(mock_llm, adzuna_response, output_dir):
     state = run_on_fixture(mock_llm, adzuna_response)
     brief = state["brief"]
     assert brief["summary"] == (
@@ -293,7 +293,7 @@ def test_brief_has_python_numbers_and_is_saved(mock_llm, adzuna_response, sample
     )
     assert brief["run_notes"]["problems"] == state["errors"] == []
 
-    folder = samples_dir / "data-analyst-bangalore"
+    folder = output_dir / "data-analyst-bangalore"
     assert state["brief_path"] == str(folder)
     assert json.loads((folder / "brief.json").read_text(encoding="utf-8")) == brief
     assert "# Market brief: Data Analyst" in (folder / "brief.md").read_text(encoding="utf-8")
@@ -836,7 +836,7 @@ def test_edit_without_effect_is_noted(mock_llm):
     assert message.startswith("edit 1 'looks fine': changed nothing. ")
 
 
-def test_edited_place_reaches_the_brief(mock_llm, samples_dir):
+def test_edited_place_reaches_the_brief(mock_llm, output_dir):
     moved = plan_edit(where="London", country="gb", country_quote="London")
     graph, _ = start_for_approval(mock_llm, moved)
     reply_to(graph, "search London instead")
@@ -844,7 +844,7 @@ def test_edited_place_reaches_the_brief(mock_llm, samples_dir):
     assert (state["request"].location, state["request"].country) == ("London", "gb")
     assert "in London" in state["brief"]["summary"]
     assert "Bangalore" not in state["brief"]["summary"]
-    assert state["brief_path"] == str(samples_dir / "data-analyst-london")
+    assert state["brief_path"] == str(output_dir / "data-analyst-london")
 
 
 def test_broadening_does_not_ask_for_approval_again(mock_llm):

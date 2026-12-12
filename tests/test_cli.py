@@ -148,14 +148,37 @@ def test_main_prints_top_skills(mock_llm, adzuna_response, capsys):
     )
 
 
-def test_main_prints_the_brief_and_its_folder(mock_llm, adzuna_response, samples_dir, capsys):
+def test_main_prints_the_brief_and_its_folder(mock_llm, adzuna_response, output_dir, capsys):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
     cli.main(["Civil Engineer, Texas", "--auto-approve"])
     output = capsys.readouterr().out
-    folder = samples_dir / "civil-engineer-texas"
+    folder = output_dir / "civil-engineer-texas"
     assert (folder / "brief.md").read_text(encoding="utf-8") in output
     assert f"Brief saved to {folder}\n" in output
+
+
+def test_main_saves_a_sample_only_when_asked(mock_llm, output_dir, samples_dir, capsys):
+    mock_llm(CLEAR)
+    args = ["Civil Engineer, Texas", "--auto-approve", "--save-sample", "My-sample_1"]
+    assert cli.main(args) == 0
+    folder = samples_dir / "My-sample_1"
+    assert (folder / "brief.json").exists() and (folder / "brief.md").exists()
+    assert f"Brief saved to {folder}\n" in capsys.readouterr().out
+    assert not output_dir.exists()
+
+
+@pytest.mark.parametrize("name", ["", "../x", "a/b", "a\\b", "C:x", "..", "a\n"])
+def test_main_rejects_an_unsafe_sample_name(mock_llm, capsys, name):
+    clarity = mock_llm(CLEAR)
+    with pytest.raises(SystemExit):
+        cli.main(["Civil Engineer, Texas", "--auto-approve", "--save-sample", name])
+    assert "use only letters, digits, hyphens and underscores" in capsys.readouterr().err
+    clarity.invoke.assert_not_called()
+
+
+def test_parse_sample_name_returns_a_valid_name():
+    assert cli.parse_sample_name("clear_data-analyst2") == "clear_data-analyst2"
 
 
 def test_print_brief_without_a_saved_file(capsys):

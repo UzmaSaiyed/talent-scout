@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -221,6 +222,14 @@ def enable_cache() -> None:
         return
     # Imported only when needed: the package is large, and most runs do without it.
     from langchain_community.cache import SQLiteCache
+
+    # SQLiteCache gives no way to pass allowed_objects, so each cached answer would print
+    # this. Set after the imports, because LangChain adds its own filters when it is imported.
+    warnings.filterwarnings(
+        "ignore",
+        message="The default value of `allowed_objects`",
+        category=PendingDeprecationWarning,
+    )
 
     LLM_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     set_llm_cache(SQLiteCache(str(LLM_CACHE_PATH)))

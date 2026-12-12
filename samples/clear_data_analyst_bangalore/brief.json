@@ -8,13 +8,13 @@
       "evidence": "demand"
     },
     {
-      "text": "The median salary is INR 1,275,000, based on 6 of 49 postings (12%). Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.363, within the 0.5 limit.",
+      "text": "The median advertised salary is INR 1,275,000, calculated from 6 of 49 postings (12%). Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.363, within the 0.5 limit.",
       "confidence": "Low",
       "n_postings": 6,
       "evidence": "salary"
     },
     {
-      "text": "Salary is disclosed in 6 of 49 postings (12%).",
+      "text": "Salary information is disclosed in 6 of 49 postings (12%).",
       "confidence": "High",
       "n_postings": 49,
       "evidence": "disclosure"
@@ -32,7 +32,7 @@
       "evidence": "employers"
     },
     {
-      "text": "The top skill is sql (4 of 49, 8%). Note: descriptions are truncated, so shares are a lower bound.",
+      "text": "SQL is the most requested skill (4 of 49, 8%). Note: descriptions are truncated, so shares are a lower bound.",
       "confidence": "Medium",
       "n_postings": 49,
       "evidence": "skills"
@@ -61,6 +61,9 @@
   "run_notes": {
     "questions_asked": [],
     "answers_given": [],
+    "plan_review": [
+      "plan approved by the user"
+    ],
     "data_source": "Adzuna job postings, Bangalore",
     "time_window": "last 30 days (postings dated 2026-11-12 to 2026-12-12)",
     "postings_analysed": 49,

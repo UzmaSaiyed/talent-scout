@@ -97,11 +97,19 @@ def test_markdown_shows_every_part():
         assert line in text.splitlines()
 
 
-def test_save_brief_writes_both_files_and_replaces_old_ones(samples_dir):
+def test_save_brief_writes_both_files_and_replaces_old_ones(output_dir, samples_dir):
     request = HiringRequest(role="Data Analyst", location="Zürich")
     save_brief(DEFAULT_DRAFT.model_copy(update={"summary": "old"}), request)
     folder = save_brief(DEFAULT_DRAFT, request)
-    assert folder == samples_dir / "data-analyst-zurich"
+    assert folder == output_dir / "data-analyst-zurich"
+    assert not samples_dir.exists()
     saved = (folder / "brief.json").read_text(encoding="utf-8")
     assert MarketBrief.model_validate_json(saved) == DEFAULT_DRAFT
     assert (folder / "brief.md").read_text(encoding="utf-8") == to_markdown(DEFAULT_DRAFT)
+
+
+def test_save_brief_uses_the_sample_name_if_given(output_dir, samples_dir):
+    folder = save_brief(DEFAULT_DRAFT, HiringRequest(role="Data Analyst"), "my_sample")
+    assert folder == samples_dir / "my_sample"
+    assert (folder / "brief.json").exists() and (folder / "brief.md").exists()
+    assert not output_dir.exists()

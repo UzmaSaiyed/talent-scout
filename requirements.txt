@@ -6,4 +6,6 @@ langchain-google-genai>=4.6,<5
 pydantic>=2.14,<3
 httpx>=0.29,<1
 python-dotenv>=1.2,<2
+fastapi>=0.168,<1
+uvicorn>=0.56,<1
 pytest>=9.2,<10

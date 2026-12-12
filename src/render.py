@@ -7,7 +7,10 @@ from pathlib import Path
 from src.brief import Insight, MarketBrief, RunNotes, SalaryBand
 from src.state import HiringRequest
 
-SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
+ROOT = Path(__file__).resolve().parent.parent
+# Not in git. Only briefs that are worth keeping go to samples/.
+OUTPUT_DIR = ROOT / "output"
+SAMPLES_DIR = ROOT / "samples"
 MAX_SLUG_LENGTH = 60
 
 
@@ -91,12 +94,15 @@ def to_markdown(brief: MarketBrief) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save_brief(brief: MarketBrief, request: HiringRequest) -> Path:
+def save_brief(
+    brief: MarketBrief, request: HiringRequest, sample_name: str | None = None
+) -> Path:
     """Write brief.json and brief.md, and return their folder.
 
-    The same request always uses the same folder, so a new run replaces the old brief.
+    This is samples/<sample_name>/ if a name is given, and otherwise output/<slug>/.
+    The same name or request always uses the same folder, so a new run replaces the old brief.
     """
-    folder = SAMPLES_DIR / slugify(request)
+    folder = SAMPLES_DIR / sample_name if sample_name else OUTPUT_DIR / slugify(request)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "brief.json").write_text(brief.model_dump_json(indent=2) + "\n", encoding="utf-8")
     (folder / "brief.md").write_text(to_markdown(brief), encoding="utf-8")
