@@ -1,0 +1,93 @@
+"""Typed state shared by every node in the graph."""
+
+from datetime import datetime
+from operator import add
+from typing import Annotated, Any, TypedDict
+
+from pydantic import BaseModel, ConfigDict
+
+
+class HiringRequest(BaseModel):
+    """What the user wants to hire for. None always means "not stated"."""
+
+    # Job title as the user put it, e.g. "data analyst".
+    role: str | None = None
+    # City or region to hire in, e.g. "Bangalore".
+    location: str | None = None
+    # Experience level, e.g. "junior" or "senior".
+    seniority: str | None = None
+    # True for remote, False for on-site.
+    remote: bool | None = None
+    # ISO code for salaries in the brief, e.g. "INR".
+    currency: str | None = None
+
+
+class SearchPlan(BaseModel):
+    """How to search Adzuna for the request."""
+
+    # Titles to search for, because employers name the same role differently.
+    title_variants: list[str]
+    # Adzuna country code, which is part of the API URL, e.g. "in".
+    country: str
+    # Place within the country; None searches the whole country.
+    where: str | None = None
+    # Ignore postings older than this, so the brief reflects the current market.
+    max_days_old: int = 30
+    # Postings wanted for a useful analysis; fewer than this triggers a broader search.
+    target_count: int = 50
+
+
+class Posting(BaseModel):
+    """One Adzuna job posting, reduced to the fields we use."""
+
+    # Adzuna returns some IDs as numbers and others as strings.
+    model_config = ConfigDict(coerce_numbers_to_str=True)
+
+    # Adzuna's ID, used to remove duplicates across searches.
+    id: str
+    # Job title as advertised.
+    title: str
+    # Employer's display name; None if the posting does not give one.
+    company: str | None = None
+    # Display name of the place, e.g. "Bangalore, Karnataka".
+    location: str | None = None
+    # When the posting was created.
+    created: datetime
+    # Bottom of the salary range. Often missing: keep None, since 0 would skew the medians.
+    salary_min: float | None = None
+    # Top of the salary range; None when missing, as above.
+    salary_max: float | None = None
+    # True if Adzuna estimated the salary, so estimates can be kept apart from real ones.
+    salary_is_predicted: bool = False
+    # Description text, which Adzuna cuts short; skills are extracted from it.
+    description: str
+    # Link to the posting, so claims in the brief can be traced to a source.
+    redirect_url: str
+
+
+# total=False because a run starts with only the request and nodes fill in the rest.
+class AgentState(TypedDict, total=False):
+    """State passed between nodes. A node returns only the fields it changes."""
+
+    # What the user wants to hire for.
+    request: HiringRequest
+    # True if the request is too vague to search; decides the first branch.
+    needs_clarification: bool
+    # Questions to ask the user when clarification is needed.
+    clarification_questions: list[str]
+    # The user's answers, in the same order as the questions.
+    clarification_answers: list[str]
+    # Current search settings; broadening replaces them.
+    search_plan: SearchPlan
+    # Postings found so far. Each fetch replaces the list, so it must return all of them.
+    postings: list[Posting]
+    # Number of fetches completed; stops the broaden loop from running forever.
+    fetch_attempts: int
+    # Numbers computed in Python from the postings, never by the LLM.
+    analysis: dict[str, Any]
+    # The finished market brief.
+    brief: dict[str, Any]
+    # What each node did, for tracing a run. `add` appends instead of overwriting.
+    run_notes: Annotated[list[str], add]
+    # Problems that did not stop the run. Appended, so no error is lost.
+    errors: Annotated[list[str], add]
