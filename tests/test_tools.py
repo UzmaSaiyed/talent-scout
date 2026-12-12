@@ -43,7 +43,7 @@ def search(**changes):
 def test_request_sent_to_adzuna(online, adzuna_response):
     get = online((200, adzuna_response))
     message = search(page=2)
-    assert message.content == "50 postings on page 2 of 632 matches (API)"
+    assert message.content == "50 postings on page 2 of 632 matches"
     assert get.call_args.args[0].endswith("/jobs/in/search/2")
     assert get.call_args.kwargs["timeout"] == 20
     assert get.call_args.kwargs["params"] == {
@@ -67,7 +67,7 @@ def test_same_search_calls_api_once(online, adzuna_response):
     first = search()
     second = search(what=" data  ANALYST ", country="IN")
     assert get.call_count == 1
-    assert "(cache)" in second.content
+    assert second.artifact["source"] == "cache"
     assert (first.artifact["source"], second.artifact["source"]) == ("API", "cache")
     assert second.artifact["results"] == first.artifact["results"]
 
@@ -101,8 +101,8 @@ def test_damaged_cache_file_is_fetched_again(online, adzuna_response):
     get = online((200, adzuna_response), (200, adzuna_response))
     search()
     next(tools.CACHE_DIR.iterdir()).write_text("{broken")
-    assert "(API)" in search().content
-    assert "(cache)" in search().content
+    assert search().artifact["source"] == "API"
+    assert search().artifact["source"] == "cache"
     assert get.call_count == 2
 
 
@@ -133,7 +133,7 @@ def test_permanent_error_is_not_retried(online, failure):
 def test_failure_is_not_cached(online, adzuna_response):
     online((401, {}), (200, adzuna_response))
     search()
-    assert "(API)" in search().content
+    assert search().artifact["source"] == "API"
 
 
 @pytest.mark.parametrize("body", [[], {}, {"results": None}])
@@ -162,7 +162,7 @@ def test_missing_keys_are_an_error(online, monkeypatch):
 def test_offline_uses_matching_fixture_for_any_age():
     for days in (30, 60):
         message = search(max_days_old=days)
-        assert "(fixture, age limit not applied)" in message.content
+        assert message.artifact["source"] == "fixture"
         assert message.artifact["source"] == "fixture"
         assert len(message.artifact["results"]) == 50
 
@@ -171,7 +171,7 @@ def test_offline_prefers_cache(online, monkeypatch):
     online((200, {"count": 0, "results": []}))
     search()
     monkeypatch.setenv("ADZUNA_OFFLINE", "1")
-    assert "(cache)" in search().content
+    assert search().artifact["source"] == "cache"
 
 
 @pytest.mark.parametrize(

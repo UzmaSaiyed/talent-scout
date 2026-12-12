@@ -97,7 +97,7 @@ def normalise_skill(name: str) -> str:
 
 
 def top_skills(skills_by_posting: list[list[str]], n: int = TOP_SKILLS) -> list[dict[str, Any]]:
-    """Return the skills named in the most postings, with count, share and confidence.
+    """Return the skills named in the most postings, with count, share, confidence and label.
 
     Takes one list of skills per analysed posting, including empty lists: those postings
     count towards the share. Words on the STOPLIST are left out, so every later step sees
@@ -105,12 +105,25 @@ def top_skills(skills_by_posting: list[list[str]], n: int = TOP_SKILLS) -> list[
     """
     total = len(skills_by_posting)
     counts: Counter[str] = Counter()
+    spellings: Counter[str] = Counter()
     for skills in skills_by_posting:
         # A set, so "Postgres" and "PostgreSQL" in one posting count once.
         counts.update({normalise_skill(skill) for skill in skills} - STOPLIST - {""})
+        spellings.update({" ".join(skill.split()) for skill in skills})
     # Ties are sorted by name, so the result does not depend on the search order.
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    return [describe_skill(skill, count, total) for skill, count in ranked[:n]]
+    return [
+        describe_skill(skill, count, total) | {"label": skill_label(skill, spellings)}
+        for skill, count in ranked[:n]
+    ]
+
+
+def skill_label(skill: str, spellings: Counter[str]) -> str:
+    """Return the most common way to write a skill, e.g. "SQL" for "sql"."""
+    # Aliases do not count: "Postgres" is not a spelling of "postgresql".
+    found = [name for name in spellings if clean(name) == skill]
+    # Ties go to the first in sort order, which puts capitals before lowercase.
+    return min(found, key=lambda name: (-spellings[name], name), default=skill)
 
 
 def describe_skill(skill: str, count: int, total: int) -> dict[str, Any]:

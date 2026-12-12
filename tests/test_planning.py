@@ -4,9 +4,14 @@ from pydantic import ValidationError
 from src.planning import (
     BroadenDraft,
     PlanDraft,
+    PlanEdit,
     add_titles,
+    apply_edit,
     broaden_messages,
     build_plan,
+    describe_changes,
+    edit_messages,
+    move_request,
     plan_messages,
     widen_plan,
     widen_where,
@@ -92,3 +97,100 @@ def test_messages_contain_request_and_plan():
     assert '"role":"Nurse"' in plan_messages(HiringRequest(role="Nurse"))[-1].content
     text = broaden_messages(PLAN, 7)[-1].content
     assert "Bangalore" in text and "Postings found: 7" in text
+
+
+def test_widen_plan_keeps_a_longer_approved_period():
+    plan = PLAN.model_copy(update={"max_days_old": 90})
+    assert widen_plan(plan, None).max_days_old == 90
+
+
+def edit(**changes):
+    """Return an edit that repeats PLAN except for the given changes."""
+    return PlanEdit(**(PLAN.model_dump() | changes))
+
+
+def test_apply_edit_changes_the_plan_and_tidies_the_titles():
+    titles = ["data analyst", " bi analyst ", "BI Analyst", " "]
+    plan, problems = apply_edit(PLAN, edit(title_variants=titles, where=" "), "add BI analyst")
+    assert problems == []
+    assert plan == SearchPlan(title_variants=["data analyst", "bi analyst"], country="in")
+
+
+@pytest.mark.parametrize(
+    "changes, problem",
+    [
+        ({"title_variants": []}, "the number of titles must be 1 to 5, not 0"),
+        ({"title_variants": ["a"]}, None),
+        ({"title_variants": list("abcde")}, None),
+        ({"title_variants": list("abcdef")}, "the number of titles must be 1 to 5, not 6"),
+        ({"max_days_old": 0}, "max_days_old must be 1 to 90, not 0"),
+        ({"max_days_old": 1}, None),
+        ({"max_days_old": 90}, None),
+        ({"max_days_old": 91}, "max_days_old must be 1 to 90, not 91"),
+        ({"target_count": 9}, "target_count must be 10 to 200, not 9"),
+        ({"target_count": 10}, None),
+        ({"target_count": 200}, None),
+        ({"target_count": 201}, "target_count must be 10 to 200, not 201"),
+    ],
+)
+def test_apply_edit_checks_the_limits(changes, problem):
+    plan, problems = apply_edit(PLAN, edit(**changes), "x")
+    assert problems == ([problem] if problem else [])
+    assert (plan == PLAN) == bool(problem)
+
+
+def test_apply_edit_is_all_or_nothing():
+    changes = {"title_variants": ["bi analyst"], "max_days_old": 365, "target_count": 1}
+    plan, problems = apply_edit(PLAN, edit(**changes), "x")
+    assert plan == PLAN
+    assert len(problems) == 2
+
+
+@pytest.mark.parametrize(
+    "country, quote, text, problem",
+    [
+        ("UK", "in  london", "Search in London", None),
+        ("gb", None, "use 60 days", "the country would change to 'gb', which was not asked for"),
+        ("gb", " ", "use 60 days", "the country would change to 'gb', which was not asked for"),
+        ("gb", "the UK", "use 60 days", "the country would change to 'gb', which was not asked for"),
+        ("ae", "Dubai", "try Dubai", "Adzuna has no data for country 'ae'"),
+        ("India", None, "x", "country must be a two-letter ISO code, got 'India'"),
+    ],
+)
+def test_apply_edit_changes_the_country_only_if_asked(country, quote, text, problem):
+    changed = edit(country=country, country_quote=quote, where=None)
+    plan, problems = apply_edit(PLAN, changed, text)
+    assert problems == ([problem] if problem else [])
+    assert plan.country == ("in" if problem else "gb")
+
+
+def test_apply_edit_without_a_country_keeps_it():
+    # Also for a country Adzuna lacks: the user did not choose it in this edit.
+    plan = PLAN.model_copy(update={"country": "ae"})
+    assert apply_edit(plan, edit(country=None), "x") == (plan, [])
+
+
+def test_describe_changes():
+    new = PLAN.model_copy(
+        update={"title_variants": ["data analyst", "bi analyst"], "where": None, "max_days_old": 60}
+    )
+    assert describe_changes(PLAN, new) == (
+        "title_variants: data analyst → data analyst, bi analyst; "
+        "where: Bangalore → the whole country; max_days_old: 30 → 60"
+    )
+    assert describe_changes(PLAN, PLAN) == ""
+
+
+def test_move_request_follows_an_edited_place():
+    request = HiringRequest(role="Data Analyst", location="Bengaluru")
+    longer = PLAN.model_copy(update={"max_days_old": 60})
+    assert move_request(request, PLAN, longer) == request
+    moved = PLAN.model_copy(update={"where": "London", "country": "gb"})
+    assert move_request(request, PLAN, moved) == HiringRequest(
+        role="Data Analyst", location="London", country="gb"
+    )
+
+
+def test_edit_messages_contain_plan_and_changes():
+    text = edit_messages(PLAN, "use 60 days")[-1].content
+    assert PLAN.model_dump_json() in text and "Changes: use 60 days" in text

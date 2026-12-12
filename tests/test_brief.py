@@ -43,10 +43,12 @@ from src.brief import (
     share_text,
     signal_sentence,
     skew_text,
+    skill_share_text,
     standard_texts,
     text_problem,
     time_window,
     top_employer,
+    top_skill_text,
 )
 from src.skills import SHARE_CAVEAT
 from src.state import HiringRequest, Posting, SearchPlan
@@ -57,7 +59,9 @@ ALL_INSIGHTS = ["demand", "salary", "disclosure", "recency", "employers", "skill
 
 
 def skill(name, share=0.5, confidence="Medium"):
-    return {"skill": name, "count": 20, "share": share, "confidence": confidence}
+    return {
+        "skill": name, "label": name, "count": 20, "share": share, "confidence": confidence
+    }
 
 
 def tool_call(source, results=50, used_api=None):
@@ -121,6 +125,7 @@ def make_state(stats=None, skills=("sql", "aws s3", "excel"), **changes):
         },
         "questions_asked": ["Which city?"],
         "answers_given": ["Bangalore"],
+        "plan_review": ["plan approved by the user"],
         "tool_calls": [tool_call("API"), tool_call(None, 0, True)],
         "fetch_attempts": 1,
         "run_notes": ["intake: request received", "assumption: country unknown; searching 'in'"],
@@ -171,6 +176,7 @@ def test_python_overwrites_everything_but_the_text():
     assert brief.run_notes.model_dump() == {
         "questions_asked": ["Which city?"],
         "answers_given": ["Bangalore"],
+        "plan_review": ["plan approved by the user"],
         "data_source": "Adzuna job postings, the whole country (IN)",
         "time_window": "last 30 days (postings dated 2026-11-13 to 2026-12-12)",
         "postings_analysed": 40,
@@ -249,7 +255,28 @@ def test_low_salary_confidence_is_stated():
 
 def test_skills_insight_shows_the_caveat():
     brief, _ = build_brief(make_state(), DEFAULT_DRAFT, [])
-    assert insight(brief, "skills").text == f"LLM: sql (20 of 38, 50%). Note: {SHARE_CAVEAT}"
+    assert insight(brief, "skills").text == (
+        f"sql is among the most requested skills (20 of 38, 50%). Note: {SHARE_CAVEAT}"
+    )
+
+
+@pytest.mark.parametrize(
+    "second_count, text",
+    [
+        (None, "SQL is the most requested skill (4 of 49, 8%)."),
+        (3, "SQL is the most requested skill (4 of 49, 8%)."),
+        (4, "SQL is among the most requested skills (4 of 49, 8%)."),
+    ],
+)
+def test_top_skill_text(second_count, text):
+    skills = [{"skill": "sql", "label": "SQL", "count": 4, "share": 4 / 49}]
+    if second_count:
+        skills.append({"skill": "python", "label": "Python", "count": second_count})
+    assert top_skill_text({"top_skills": skills, "analysed_count": 49}) == text
+
+
+def test_skill_share_text():
+    assert skill_share_text({"count": 4, "share": 4 / 49}, {"analysed_count": 49}) == "4 of 49, 8%"
 
 
 def test_brief_without_any_data():
@@ -395,9 +422,9 @@ def test_pay_is_clear(share, spread, clear):
     assert pay_is_clear(make_stats(share=share, spread=spread)["salary"]) == clear
 
 
-def test_insight_ratings_use_the_weakest_skill():
+def test_insight_ratings_use_the_top_skill():
     state = make_state()
-    state["analysis"]["top_skills"][1]["confidence"] = "Low"
+    state["analysis"]["top_skills"][0]["confidence"] = "Low"
     assert insight_ratings(state["stats"], state["analysis"])["skills"] == (38, "Low")
 
 
@@ -429,11 +456,6 @@ def test_placeholders_leave_out_unknown_values():
     }
 
 
-def test_standard_texts_list_the_known_skills():
-    texts = standard_texts({"skill_1": "sql (50%)"}, Outlook("Competitive", ["x"]))
-    assert texts["skills"] == "The skills named most often are {skill_1}."
-
-
 def test_job_titles_without_a_role():
     assert job_titles(make_state(request=HiringRequest())) == ["data analyst", "bi analyst"]
 
@@ -456,6 +478,7 @@ def test_list_assumptions_names_a_wider_search_and_another_currency():
     request = HiringRequest(role="Data Analyst", currency="USD")
     found = list_assumptions(make_state(request=request, fetch_attempts=3))
     assert "widened to the whole country, the last 30 days" in found[1]
+    assert found[1].endswith("(this wider plan was not sent for approval)")
     assert found[2] == "salaries are in INR, not converted to the requested USD"
     assert found[3:] == list(DEFAULT_ASSUMPTIONS)
 
@@ -659,8 +682,8 @@ def test_prompt_holds_stats_but_no_postings():
     data = json.loads(human.content)
     assert data["stats"]["demand"]["market_total_count"] == 632
     assert data["outlook"]["label"] == "Favourable"
-    # Python writes the demand insight alone.
-    assert data["insights"] == ALL_INSIGHTS[1:]
+    # Python writes the demand and skills insights alone.
+    assert data["insights"] == ALL_INSIGHTS[1:-1]
     assert data["required"]["salary"] == ["salary_median", "salary_base"]
     assert data["placeholders"]["skill_1"] == "sql (20 of 38, 50%)"
 

@@ -5,13 +5,14 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from langchain_core.globals import set_llm_cache
 from langchain_core.messages import AIMessage
 
-from src import tools
+from src import llm, tools
 from src.brief import HiringOutlook, Insight, MarketBrief, Recommendations, SalaryBand
 from src.clarity import ClarityCheck
 from src.extract import BatchSkills, PostingSkills
-from src.planning import BroadenDraft, PlanDraft
+from src.planning import BroadenDraft, PlanDraft, PlanEdit
 from src.tools import cache_path, normalise_params, write_cache
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "adzuna_in_data_analyst.json"
@@ -68,6 +69,17 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setenv("ADZUNA_OFFLINE", "1")
     blocked = Mock(side_effect=AssertionError("a test tried to call a real API"))
     monkeypatch.setattr(tools.httpx, "get", blocked)
+
+
+@pytest.fixture(autouse=True)
+def fresh_llm_state(monkeypatch, tmp_path):
+    """Start without an LLM cache and without models marked as out of quota."""
+    monkeypatch.setenv("LLM_CACHE", "0")
+    monkeypatch.setattr(llm, "LLM_CACHE_PATH", tmp_path / "cache" / "llm.sqlite")
+    llm.start_run()
+    yield
+    # Global in LangChain, so it would otherwise answer the calls of later tests.
+    set_llm_cache(None)
 
 
 @pytest.fixture(autouse=True)
@@ -144,7 +156,8 @@ def mock_llm(monkeypatch):
     """Replace the LLM with one that returns the given clarity checks in order.
 
     Planning, broadening, searching and extracting have defaults; by default no search is
-    made. extractor stands for both the main and the fallback model.
+    made. extractor stands for both the main and the fallback model. edits are the replies to
+    the user's changes to the plan, in order; an exception stands for a failing call.
     """
 
     def install(
@@ -154,11 +167,14 @@ def mock_llm(monkeypatch):
         searches=(),
         extractor=None,
         draft=DEFAULT_DRAFT,
+        edits=(),
     ):
         clarity = Mock()
         clarity.invoke.side_effect = list(checks)
         by_schema = {ClarityCheck: clarity, PlanDraft: Mock(), BroadenDraft: Mock()}
         by_schema[MarketBrief] = Mock()
+        by_schema[PlanEdit] = Mock()
+        by_schema[PlanEdit].invoke.side_effect = list(edits)
         by_schema[PlanDraft].invoke.side_effect = lambda _: plan
         # An exception here stands for a failing LLM call.
         failed = isinstance(broader, Exception)

@@ -84,6 +84,7 @@ def to_markdown(brief: MarketBrief) -> str:
         f"- Postings analysed: {notes.postings_analysed:,}",
         f"- API calls: {format_api_calls(notes)}",
         *nested_list("Questions and answers", questions),
+        *nested_list("Plan review", notes.plan_review),
         *nested_list("Assumptions", notes.assumptions),
         *nested_list("Problems", notes.problems),
     ]

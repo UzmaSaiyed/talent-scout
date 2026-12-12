@@ -1,6 +1,7 @@
 # Talent Market Scout Agent
-LangGraph StateGraph agent: hiring request → clarify (interrupt) → plan → fetch Adzuna postings
-→ analyse → structured market brief (Pydantic → JSON + Markdown).
+LangGraph StateGraph agent: hiring request → clarify (interrupt) → plan
+→ approve plan (interrupt) → fetch Adzuna postings → analyse
+→ structured market brief (Pydantic → JSON + Markdown).
 
 ## Rules
 - Python 3.11+, LangGraph + LangChain. Typed state (TypedDict + Pydantic models).

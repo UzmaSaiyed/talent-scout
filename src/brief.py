@@ -61,7 +61,6 @@ REQUIRED = {
     "disclosure": ("disclosure",),
     "recency": ("recent_postings", "recent_window"),
     "employers": ("top_employer",),
-    "skills": ("skill_1",),
     "reason": ("market_total", "recent_postings", "recent_window", "pay_evidence"),
 }
 
@@ -165,6 +164,8 @@ class RunNotes(BaseModel):
 
     questions_asked: list[str] = Field(default_factory=list)
     answers_given: list[str] = Field(default_factory=list)
+    # The user's decision about the search plan, and any edits.
+    plan_review: list[str] = Field(default_factory=list)
     data_source: str = ""
     time_window: str = ""
     postings_analysed: int = 0
@@ -335,12 +336,9 @@ def insight_ratings(
         ratings["employers"] = rate_share((employer["count"] if employer else 1) / sample, sample)
         if skew_text(stats):
             ratings["skew"] = ratings["employers"]
-    skills = analysis["top_skills"][:MAX_SKILLS]
-    if skills:
-        # One insight covers them all, so it is only as reliable as the weakest share.
-        order = ("Low", "Medium", "High")
-        weakest = min((item["confidence"] for item in skills), key=order.index)
-        ratings["skills"] = (analysis["analysed_count"], weakest)
+    if analysis["top_skills"]:
+        # The insight names only the top skill; see top_skill_text().
+        ratings["skills"] = (analysis["analysed_count"], analysis["top_skills"][0]["confidence"])
     return ratings
 
 
@@ -365,6 +363,11 @@ def describe_place(state: AgentState) -> str:
     if state["fetch_attempts"] > 1:
         return f"{location} and, after widening, {area}"
     return location
+
+
+def skill_share_text(item: dict[str, Any], analysis: dict[str, Any]) -> str:
+    """Show how many of the analysed postings name a skill, e.g. "4 of 49, 8%"."""
+    return f"{item['count']:,} of {analysis['analysed_count']:,}, {item['share']:.0%}"
 
 
 def placeholder_values(state: AgentState) -> dict[str, str]:
@@ -401,8 +404,7 @@ def placeholder_values(state: AgentState) -> dict[str, str]:
         values["top_employer"] = f"{employer['company']} with {share}"
     # Name and share together, so the LLM cannot give a skill the wrong share.
     for rank, item in enumerate(analysis["top_skills"][:MAX_SKILLS], start=1):
-        base = f"{item['count']:,} of {analysis['analysed_count']:,}"
-        values[f"skill_{rank}"] = f"{item['skill']} ({base}, {item['share']:.0%})"
+        values[f"skill_{rank}"] = f"{item['label']} ({skill_share_text(item, analysis)})"
     return values
 
 
@@ -439,6 +441,14 @@ def no_dominance_text(stats: dict[str, Any]) -> str:
     )
 
 
+def top_skill_text(analysis: dict[str, Any]) -> str:
+    """Name the skill that most postings ask for."""
+    top, *others = analysis["top_skills"]
+    tied = bool(others) and others[0]["count"] == top["count"]
+    rank = "among the most requested skills" if tied else "the most requested skill"
+    return f"{top['label']} is {rank} ({skill_share_text(top, analysis)})."
+
+
 def fixed_texts(state: AgentState) -> dict[str, str]:
     """Return the texts that Python writes alone, because their wording is set."""
     stats, texts = state["stats"], {}
@@ -449,6 +459,8 @@ def fixed_texts(state: AgentState) -> dict[str, str]:
     skew = skew_text(stats)
     if skew:
         texts["skew"] = f"{skew}."
+    if state["analysis"]["top_skills"]:
+        texts["skills"] = top_skill_text(state["analysis"])
     outlook = hiring_outlook(stats)
     if not outlook.enough_data:
         # The LLM has nothing to explain here, so its sentence could only be made up.
@@ -467,7 +479,6 @@ def standard_texts(values: dict[str, str], outlook: Outlook) -> dict[str, str]:
         pay = f"{pay}, based on {{salary_base}}."
     else:
         pay = salary = "{salary_base} give a usable salary, too few for a salary band."
-    skills = ", ".join(f"{{{name}}}" for name in values if name.startswith("skill_"))
     return {
         "summary": (
             "This brief covers {sample_size} for {role} in {place} from {window}. "
@@ -477,7 +488,6 @@ def standard_texts(values: dict[str, str], outlook: Outlook) -> dict[str, str]:
         "disclosure": "{disclosure} give pay information.",
         "recency": "{recent_postings} were posted in {recent_window}.",
         "employers": "The top employer is {top_employer}.",
-        "skills": f"The skills named most often are {skills}.",
         "reason": signal_sentence(outlook),
     }
 
@@ -608,7 +618,8 @@ def list_assumptions(state: AgentState) -> list[str]:
         found.append(
             "too few postings at first, so the search was widened to "
             f"{plan.where or 'the whole country'}, the last {plan.max_days_old} days and "
-            f"these titles: {', '.join(plan.title_variants)}"
+            f"these titles: {', '.join(plan.title_variants)} "
+            "(this wider plan was not sent for approval)"
         )
     wanted, given = state["request"].currency, state["stats"]["salary"]["currency"]
     if wanted and given and clean(wanted) != clean(given):
@@ -640,6 +651,7 @@ def make_run_notes(state: AgentState, problems: list[str]) -> RunNotes:
     return RunNotes(
         questions_asked=state["questions_asked"],
         answers_given=state["answers_given"],
+        plan_review=state["plan_review"],
         data_source=data_source(state),
         time_window=time_window(state),
         postings_analysed=state["analysis"]["posting_count"],

@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolCall, ToolM
 from langchain_core.runnables import Runnable
 from pydantic import ValidationError
 
+from src.llm import describe_error, shorten
 from src.state import Posting, SearchPlan
 from src.tools import failed_search, search_jobs
 
@@ -88,11 +89,14 @@ def execute_call(call: ToolCall, results: SearchResults) -> ToolMessage:
             "total_count": found["total"],
         }
     )
-    line = f"{call['name']}({call['args']}) -> {message.content}"
+    line = f"{call['name']}({call['args']}) -> "
     if found["source"] is None:
-        results.add_error(line)
+        # Shortened only here: the model needs the whole message to correct its call.
+        results.add_error(line + shorten(message.content))
     else:
-        results.notes.append(line)
+        saved = found["source"] == "fixture"
+        detail = "fixture, age limit not applied" if saved else found["source"]
+        results.notes.append(f"{line}{message.content} ({detail})")
         results.raw_jobs.extend(found["results"])
     return message
 
@@ -148,10 +152,9 @@ def run_searches(
     while reason is None:
         try:
             reply = llm_with_tools.invoke(messages)
-        # Postings from earlier calls are still useful, so keep them. Only the error
-        # type is recorded, because the message could contain request details.
+        # Postings from earlier calls are still useful, so keep them.
         except Exception as error:
-            results.add_error(f"the LLM call failed ({type(error).__name__})")
+            results.add_error(f"the LLM call failed ({describe_error(error)})")
             return results
         if not reply.tool_calls:
             # The model sees only the raw result counts, so it cannot judge what is enough.
@@ -160,9 +163,14 @@ def run_searches(
             messages.append(ask_to_continue(results, plan, posting_count))
             reason = stop_reason(results, plan, posting_count)
             continue
-        messages.append(reply)
+        # LangChain adds a cost to the usage of a cached reply. Without this, the next prompt
+        # would differ from the one of the first run and miss the LLM cache.
+        messages.append(reply.model_copy(update={"usage_metadata": None}))
         for position, call in enumerate(reply.tool_calls):
-            messages.append(handle_call(call, results, plan))
+            message = handle_call(call, results, plan)
+            # The model never sees the artifact, but it is part of the LLM cache's key, and
+            # it says whether the postings came from the API or the cache.
+            messages.append(message.model_copy(update={"artifact": None}))
             # Checked after every call, because one reply can ask for several searches.
             reason = stop_reason(results, plan, count_postings(results.raw_jobs))
             if reason:

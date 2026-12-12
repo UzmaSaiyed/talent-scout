@@ -114,6 +114,12 @@ class AgentState(TypedDict, total=False):
     answers_given: list[str]
     # Current search settings; broadening replaces them.
     search_plan: SearchPlan
+    # True once the user approved the plan, or if approval is switched off.
+    plan_approved: bool
+    # Replies to the plan that were not an approval; stops the approval loop.
+    plan_edit_rounds: int
+    # The user's decision and each edit with its outcome, for the brief.
+    plan_review: list[str]
     # Postings found so far. Each fetch replaces the list, so it must return all of them.
     postings: list[Posting]
     # Search results received in all fetches, before any were removed.

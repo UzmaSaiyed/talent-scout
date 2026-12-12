@@ -26,6 +26,7 @@ GEMINI_TIMEOUT_SECONDS = 60
 RETRY_STATUS_CODES = {429, 503, 504}
 # One wait per retry, so this also sets the limit of 3 retries.
 RETRY_DELAYS_SECONDS = (2, 4, 8)
+MAX_ERROR_LENGTH = 100
 
 
 def require_env(name: str) -> str:
@@ -43,6 +44,17 @@ def redact(text: str, secrets: list[str]) -> str:
         if secret:
             text = text.replace(secret, "REDACTED")
     return text
+
+
+def describe_error(error: Exception, secrets: list[str]) -> str:
+    """Return the error's type and the first 100 characters of its message, on one line."""
+    # Redacted before the cut, which could otherwise leave part of a key behind.
+    message = " ".join(redact(str(error), secrets).split())
+    if len(message) > MAX_ERROR_LENGTH:
+        # Not "…", which some Windows consoles cannot print.
+        message = message[:MAX_ERROR_LENGTH] + "..."
+    name = type(error).__name__
+    return f"{name}: {message}" if message else name
 
 
 def status_code(error: BaseException | None) -> int | None:
@@ -126,7 +138,7 @@ def main() -> int:
             print(f"Gemini: {name} OK")
         except Exception as error:
             failed = True
-            print(f"Gemini: {name} ERROR - {redact(str(error) or repr(error), secrets)}")
+            print(f"Gemini: {name} ERROR - {describe_error(error, secrets)}")
 
     if FIXTURE_PATH.exists():
         print(f"Adzuna: SKIPPED ({FIXTURE_PATH.name} already exists)")
@@ -137,7 +149,7 @@ def main() -> int:
         print(f"Adzuna: OK ({count} postings saved)")
     except Exception as error:
         failed = True
-        print(f"Adzuna: ERROR - {redact(str(error) or repr(error), secrets)}")
+        print(f"Adzuna: ERROR - {describe_error(error, secrets)}")
 
     return int(failed)
 

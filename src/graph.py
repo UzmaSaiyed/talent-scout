@@ -7,6 +7,7 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
@@ -17,12 +18,17 @@ from src.brief import MarketBrief, brief_messages, build_brief
 from src.clarity import ClarityCheck, build_messages, merge_requests
 from src.extract import extract_batch
 from src.fetch import dedupe, filter_recent, filter_relevant, parse_postings, run_searches
-from src.llm import get_llm, get_models
+from src.llm import describe_error, get_llm, get_models, start_run
 from src.planning import (
     BroadenDraft,
     PlanDraft,
+    PlanEdit,
+    apply_edit,
     broaden_messages,
     build_plan,
+    describe_changes,
+    edit_messages,
+    move_request,
     plan_messages,
     widen_plan,
 )
@@ -45,8 +51,14 @@ from src.stats import (
 MAX_FETCH_ATTEMPTS = 3
 # After this many rounds of questions, carry on with what we know.
 MAX_CLARIFICATION_ROUNDS = 2
-# Postings per extraction call. Small enough for the model to cover every one of them.
-BATCH_SIZE = 25
+# After this many edits of the plan, search with it instead of asking again.
+MAX_PLAN_EDIT_ROUNDS = 2
+APPROVAL_MESSAGE = "Approve, or describe changes"
+# An empty reply counts too, so that pressing Enter is enough.
+APPROVALS = ("approve", "yes", "")
+# Postings per extraction call. One full page from Adzuna, so that a normal run, which needs
+# only one page, makes a single call.
+BATCH_SIZE = 50
 # Tasks run at the same time. All batches at once would hit Gemini's per-minute limit.
 MAX_CONCURRENCY = 2
 
@@ -58,6 +70,8 @@ def utc_now() -> datetime:
 
 def intake(state: AgentState) -> AgentState:
     """Set every per-request field to its starting value."""
+    # The daily quota may have been renewed since the last request in this process.
+    start_run()
     # Without this, a second request on the same thread would inherit the first one's
     # details and have no question rounds or fetch attempts left.
     return {
@@ -67,6 +81,9 @@ def intake(state: AgentState) -> AgentState:
         "clarification_rounds": 0,
         "questions_asked": [],
         "answers_given": [],
+        "plan_approved": False,
+        "plan_edit_rounds": 0,
+        "plan_review": [],
         "postings": [],
         "raw_posting_count": 0,
         "market_total_count": None,
@@ -132,6 +149,76 @@ def plan_search(state: AgentState) -> AgentState:
             f"plan_search: {plan.model_dump_json()}",
             *assumptions,
         ],
+    }
+
+
+def edit_plan(plan: SearchPlan, text: str) -> tuple[SearchPlan, str, list[str], list[str]]:
+    """Let the LLM apply the user's changes, and check the result.
+
+    Returns the plan to use, the outcome in words, the notes from the LLM, and any errors.
+    """
+    llm_notes: list[str] = []
+    try:
+        llm = get_llm(llm_notes).with_structured_output(PlanEdit)
+        edit = llm.invoke(edit_messages(plan, text))
+    # The old plan still works, so a failed edit must not end the run.
+    except Exception as error:
+        problem = f"the LLM call failed ({describe_error(error)})"
+        return plan, f"not applied, because {problem}", llm_notes, [problem]
+    if edit is None:
+        problem = "the LLM gave no answer"
+        return plan, f"not applied, because {problem}", llm_notes, [problem]
+    edited, problems = apply_edit(plan, edit, text)
+    if problems:
+        return plan, f"not applied, because {'; '.join(problems)}", llm_notes, []
+    changes = describe_changes(plan, edited)
+    return edited, f"applied ({changes})" if changes else "changed nothing", llm_notes, []
+
+
+def approve_plan(state: AgentState, config: RunnableConfig) -> AgentState:
+    """Pause for the user to approve the search plan or describe changes to it.
+
+    An edit leads back here, so the user sees the updated plan before it is used.
+    """
+    plan, review = state["search_plan"], state["plan_review"]
+    if not config.get("configurable", {}).get("require_plan_approval", True):
+        entry = "auto-approved: plan approval is switched off"
+        return {
+            "plan_approved": True,
+            "plan_review": [*review, entry],
+            "run_notes": [f"approve_plan: {entry}"],
+        }
+    # Says what became of the last edit, because a rejected one leaves the plan as it was.
+    message = f"{review[-1]}. {APPROVAL_MESSAGE}" if review else APPROVAL_MESSAGE
+    # Nothing above may have side effects: the whole node runs again on resume. For the same
+    # reason there is one pause per visit, or an earlier edit would be sent to the LLM twice.
+    reply = interrupt({"plan": plan.model_dump(), "message": message})
+
+    # On one line, because the notes are printed as a list.
+    text = " ".join(str(reply or "").split())
+    if text.lower() in APPROVALS:
+        entry = "plan approved by the user"
+        return {
+            "plan_approved": True,
+            "plan_review": [*review, entry],
+            "run_notes": [f"approve_plan: {entry}"],
+        }
+
+    rounds = state["plan_edit_rounds"] + 1
+    edited, outcome, llm_notes, errors = edit_plan(plan, text)
+    entries = [f"edit {rounds} {text!r}: {outcome}"]
+    if rounds >= MAX_PLAN_EDIT_ROUNDS:
+        entries.append(
+            f"limit of {MAX_PLAN_EDIT_ROUNDS} edit rounds reached; "
+            "continued with this plan without asking again"
+        )
+    return {
+        "search_plan": edited,
+        "request": move_request(state["request"], plan, edited),
+        "plan_edit_rounds": rounds,
+        "plan_review": [*review, *entries],
+        "run_notes": [f"approve_plan: {note}" for note in [*llm_notes, *entries]],
+        "errors": [f"approve_plan: {error}" for error in errors],
     }
 
 
@@ -211,7 +298,7 @@ def broaden(state: AgentState) -> AgentState:
     # ending the run.
     except Exception as error:
         draft = None
-        errors.append(f"broaden: the LLM call failed ({type(error).__name__})")
+        errors.append(f"broaden: the LLM call failed ({describe_error(error)})")
         notes.append(f"{errors[0]}; searching the whole country")
     wider = widen_plan(plan, draft)
     # What went wrong with the models comes before what was done about it.
@@ -220,6 +307,8 @@ def broaden(state: AgentState) -> AgentState:
         f"broaden: only {count} of {plan.target_count} postings, "
         f"widened to {wider.model_dump_json()}"
     )
+    # Asking again would stop the run halfway, so the user is told instead.
+    notes.append("broaden: the wider plan was not sent for approval")
     return {"search_plan": wider, "run_notes": notes, "errors": errors}
 
 
@@ -328,7 +417,7 @@ def write_brief(state: AgentState) -> AgentState:
             problems.append("the LLM gave no answer; standard text used")
     # The numbers are ready, so a brief in standard wording is better than none.
     except Exception as error:
-        problems.append(f"the LLM call failed ({type(error).__name__}); standard text used")
+        problems.append(f"the LLM call failed ({describe_error(error)}); standard text used")
     brief, problems = build_brief(state, draft, problems)
 
     folder = None
@@ -336,7 +425,7 @@ def write_brief(state: AgentState) -> AgentState:
         folder = save_brief(brief, state["request"])
     # The brief is still in the state, so the caller can show it.
     except OSError as error:
-        problems.append(f"the brief could not be saved ({type(error).__name__})")
+        problems.append(f"the brief could not be saved ({describe_error(error)})")
         brief.run_notes.problems.append(problems[-1])
     notes = llm_notes + problems + ([f"saved to {folder}"] if folder else [])
     return {
@@ -355,6 +444,13 @@ def route_after_clarity(state: AgentState) -> Literal["clarify", "plan_search"]:
     return "plan_search"
 
 
+def route_after_approval(state: AgentState) -> Literal["approve_plan", "fetch_postings"]:
+    """Show an edited plan again, unless every edit round is used up."""
+    if state["plan_approved"] or state["plan_edit_rounds"] >= MAX_PLAN_EDIT_ROUNDS:
+        return "fetch_postings"
+    return "approve_plan"
+
+
 def route_after_fetch(state: AgentState) -> Literal["broaden", "analyse"]:
     """Broaden when there are too few postings and an attempt is left."""
     too_few = len(state["postings"]) < state["search_plan"].target_count
@@ -364,13 +460,17 @@ def route_after_fetch(state: AgentState) -> Literal["broaden", "analyse"]:
 
 
 def build_graph() -> CompiledStateGraph:
-    """Connect the nodes and compile with in-memory checkpoints."""
+    """Connect the nodes and compile with in-memory checkpoints.
+
+    Set require_plan_approval to False in a run's "configurable" to skip the plan approval.
+    """
     graph = StateGraph(AgentState)
     for node in (
         intake,
         assess_clarity,
         clarify,
         plan_search,
+        approve_plan,
         fetch_postings,
         broaden,
         analyse,
@@ -386,7 +486,8 @@ def build_graph() -> CompiledStateGraph:
     graph.add_conditional_edges("assess_clarity", route_after_clarity)
     # Check again, because the answers may still be too vague.
     graph.add_edge("clarify", "assess_clarity")
-    graph.add_edge("plan_search", "fetch_postings")
+    graph.add_edge("plan_search", "approve_plan")
+    graph.add_conditional_edges("approve_plan", route_after_approval)
     graph.add_conditional_edges("fetch_postings", route_after_fetch)
     graph.add_edge("broaden", "fetch_postings")
     # The targets are listed because LangGraph cannot read them from a Send.

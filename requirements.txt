@@ -1,5 +1,7 @@
 langgraph>=1.3,<2
 langchain>=1.6,<2
+# Only for the optional LLM cache (LLM_CACHE=1).
+langchain-community>=0.4,<1
 langchain-google-genai>=4.6,<5
 pydantic>=2.14,<3
 httpx>=0.29,<1

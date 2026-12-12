@@ -1,6 +1,7 @@
 """Run the agent from the terminal.
 
-Usage: python -m src.cli "Data Analyst, Bangalore" [--verbose]
+Usage: python -m src.cli "Data Analyst, Bangalore" [--verbose] [--auto-approve]
+Pauses for answers if the request is unclear, and for approval of the search plan.
 Prints the search, the postings, their skills and statistics, and then the brief, which is
 also saved in samples/.
 """
@@ -15,6 +16,8 @@ from langgraph.types import Command
 
 from src.brief import MarketBrief
 from src.graph import build_graph
+from src.llm import describe_error
+from src.planning import describe_value
 from src.render import to_markdown
 from src.state import AgentState, Posting
 from src.stats import NO_DOMINANT_EMPLOYER
@@ -28,17 +31,41 @@ def ask_user(questions: list[str]) -> list[str]:
     return [input(f"- {question}\n  > ") for question in questions]
 
 
-def run_agent(graph: CompiledStateGraph, raw_request: str) -> AgentState:
+def format_plan(plan: dict[str, Any]) -> list[str]:
+    """List the plan's settings, one per line."""
+    return [
+        f"Job titles, in search order: {', '.join(plan['title_variants'])}",
+        f"Country: {plan['country'].upper()}",
+        f"Place: {describe_value('where', plan['where'])}",
+        f"Maximum age of postings: {plan['max_days_old']} days",
+        f"Postings wanted: {plan['target_count']}",
+    ]
+
+
+def ask_plan(payload: dict[str, Any]) -> str:
+    """Show the search plan and read the user's approval or changes."""
+    print_list("Proposed search plan", format_plan(payload["plan"]))
+    return input(f"\n{payload['message']} (Enter = approve)\n  > ")
+
+
+def run_agent(
+    graph: CompiledStateGraph, raw_request: str, auto_approve: bool = False
+) -> AgentState:
     """Run the graph to the end, asking the user when it pauses."""
     # Resuming only works on the same thread, so every call shares this config.
-    config = {"configurable": {"thread_id": str(uuid4())}}
+    config = {
+        "configurable": {"thread_id": str(uuid4()), "require_plan_approval": not auto_approve}
+    }
     next_input: Any = {"raw_request": raw_request}
     while True:
         graph.invoke(next_input, config)
         snapshot = graph.get_state(config)
         if not snapshot.interrupts:
             return snapshot.values
-        next_input = Command(resume=ask_user(snapshot.interrupts[0].value))
+        payload = snapshot.interrupts[0].value
+        # The plan arrives as a dict, and clarifying questions as a list.
+        ask = ask_plan if isinstance(payload, dict) else ask_user
+        next_input = Command(resume=ask(payload))
 
 
 def format_call(call: dict[str, Any]) -> str:
@@ -188,16 +215,27 @@ def main(argv: list[str] | None = None) -> int:
     """Parse the arguments, run the agent, and print the result."""
     parser = argparse.ArgumentParser(description="Talent Market Scout")
     parser.add_argument("request", help='hiring request, e.g. "Data Analyst, Bangalore"')
-    parser.add_argument("--verbose", action="store_true", help="also print the run notes")
+    parser.add_argument(
+        "--verbose", action="store_true", help="also print the run notes, and errors in full"
+    )
+    parser.add_argument(
+        "--auto-approve", action="store_true", help="search without asking to approve the plan"
+    )
     args = parser.parse_args(argv)
 
     # Postings can hold characters that a Windows console encoding lacks, which would
     # otherwise crash the report.
     sys.stdout.reconfigure(errors="replace")
     try:
-        state = run_agent(build_graph(), args.request)
+        state = run_agent(build_graph(), args.request, args.auto_approve)
     except (KeyboardInterrupt, EOFError):
         print("\nCancelled.")
+        return 1
+    except Exception as error:
+        # The full traceback is only useful for finding a bug.
+        if args.verbose:
+            raise
+        print(f"\nRun failed: {describe_error(error)}")
         return 1
 
     print_report(state, args.verbose)

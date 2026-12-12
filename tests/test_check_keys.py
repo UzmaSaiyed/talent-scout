@@ -123,6 +123,15 @@ def test_fetch_adzuna_raises_on_http_error(monkeypatch):
         check_keys.fetch_adzuna()
 
 
+def test_describe_error():
+    assert check_keys.describe_error(ValueError("two\n  lines"), []) == "ValueError: two lines"
+    assert check_keys.describe_error(ValueError(), []) == "ValueError"
+    # The key crosses the cut, so cutting first would leave part of it behind.
+    error = ValueError("x" * 95 + "my-secret-key")
+    expected = f"ValueError: {'x' * 95}REDAC..."
+    assert check_keys.describe_error(error, ["my-secret-key"]) == expected
+
+
 def test_save_fixture_redacts_and_counts(tmp_path):
     path = tmp_path / "new" / "fixture.json"
     assert check_keys.save_fixture(POSTINGS, path, ["fake-id"]) == 1
@@ -184,4 +193,4 @@ def test_main_reports_an_invalid_fallback_model(capsys):
     assert check_keys.main() == 1
     out = capsys.readouterr().out
     assert "Gemini: LLM_MODEL OK" in out
-    assert "Gemini: LLM_FALLBACK_MODEL ERROR - 404 model not found" in out
+    assert "Gemini: LLM_FALLBACK_MODEL ERROR - ValueError: 404 model not found" in out

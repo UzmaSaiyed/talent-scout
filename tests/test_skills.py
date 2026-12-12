@@ -1,6 +1,8 @@
+from collections import Counter
+
 import pytest
 
-from src.skills import ALIASES, STOPLIST, normalise_skill, top_skills
+from src.skills import ALIASES, STOPLIST, normalise_skill, skill_label, top_skills
 from src.stats import share_confidence_reason
 
 
@@ -107,3 +109,20 @@ def test_stoplist_matches_normalised_names():
 @pytest.mark.parametrize("skills", [[], [[], []]])
 def test_top_skills_without_skills(skills):
     assert top_skills(skills) == []
+
+
+@pytest.mark.parametrize(
+    "spellings, label",
+    [
+        ({"SQL": 2, "sql": 1}, "SQL"),
+        ({"SQL": 1, "sql": 1}, "SQL"),
+        ({"MSSQL": 5}, "sql"),  # another name, not a spelling of this one
+    ],
+)
+def test_skill_label(spellings, label):
+    assert skill_label("sql", Counter(spellings)) == label
+
+
+def test_top_skills_are_labelled_as_the_postings_write_them():
+    result = top_skills([["Power  BI", "MS Excel"], ["Power BI"], ["PowerBI"]])
+    assert [item["label"] for item in result] == ["Power BI", "excel"]

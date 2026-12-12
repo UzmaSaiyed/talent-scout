@@ -15,6 +15,7 @@ from src.extract import (
     extract_messages,
     retry_message,
 )
+from src.llm import DailyQuotaError
 from src.state import Posting
 
 POSTINGS = [
@@ -110,7 +111,8 @@ def test_invalid_answer_is_retried_with_the_error(first, shown):
     main, fallback = model(first, answer("1", "2")), model()
     result = extract_batch(main, fallback, POSTINGS)
     assert result.items == answer("1", "2").postings
-    assert result.notes == ["main model failed (OutputParserException)"]
+    [note] = result.notes
+    assert note.startswith("main model failed (OutputParserException: ") and "\n" not in note
     first_prompt, retry_prompt = prompts(main)
     assert retry_prompt[:-1] == first_prompt
     assert shown in retry_prompt[-1].content
@@ -143,11 +145,13 @@ def test_batch_without_any_valid_answer_returns_no_items():
         model(answer("1"), answer("1")), model(RuntimeError("down")), POSTINGS
     )
     assert result.items is None
-    assert result.notes == [
-        "main model failed (OutputParserException)",
-        "main model retry failed (OutputParserException)",
+    # LangChain adds a help link to these messages, so only their start is compared.
+    missing = "(OutputParserException: missing posting_ids: ['2']"
+    assert result.notes[0].startswith(f"main model failed {missing}")
+    assert result.notes[1].startswith(f"main model retry failed {missing}")
+    assert result.notes[2:] == [
         "using fallback model backup-model",
-        "fallback failed (RuntimeError)",
+        "fallback failed (RuntimeError: down)",
     ]
 
 
@@ -155,3 +159,25 @@ def test_notes_hold_googles_own_message():
     error = ServerError(503, {"error": {"message": "The model is overloaded."}})
     result = extract_batch(model(error), model(answer("1", "2")), POSTINGS)
     assert result.notes[0] == "main model failed (ServerError: 503 The model is overloaded.)"
+
+
+def test_daily_quota_switch_is_noted_only_once():
+    main = model(DailyQuotaError("main", first=True), DailyQuotaError("main", first=False))
+    fallback = model(answer("1", "2"), answer("1", "2"))
+    results = [extract_batch(main, fallback, POSTINGS) for _ in range(2)]
+    assert all(result.items for result in results)
+    assert [result.notes for result in results] == [
+        ["main model daily quota exceeded; using backup-model for this run"],
+        [],
+    ]
+    # One call per batch: the main model gets no retry.
+    assert len(prompts(main)) == 2
+
+
+def test_fallback_out_of_quota_is_noted_as_a_failure():
+    main = model(DailyQuotaError("main", first=False))
+    result = extract_batch(main, model(DailyQuotaError("backup", first=True)), POSTINGS)
+    assert result.items is None
+    assert result.notes == [
+        "fallback failed (DailyQuotaError: daily quota of backup exceeded)"
+    ]

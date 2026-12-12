@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
 from src import graph as graph_module
+from src import llm
 from src.clarity import ClarityCheck
 from src.extract import Extraction
 from src.graph import (
@@ -16,15 +17,17 @@ from src.graph import (
     analyse,
     analyse_batch,
     build_graph,
+    intake,
     largest_search,
     merge_skills,
     print_mermaid,
+    route_after_approval,
     route_after_clarity,
     route_after_fetch,
     send_batches,
     utc_now,
 )
-from src.planning import PlanDraft
+from src.planning import PlanDraft, PlanEdit
 from src.state import HiringRequest, Posting, SearchPlan
 from tests.conftest import (
     FIXTURE_ARGS,
@@ -35,7 +38,10 @@ from tests.conftest import (
     skills_llm,
 )
 
-CONFIG = {"configurable": {"thread_id": "test"}}
+# Most tests are not about the plan approval, so they skip it.
+CONFIG = {"configurable": {"thread_id": "test", "require_plan_approval": False}}
+# No setting here, so these tests also check that approval is on by default.
+APPROVAL_CONFIG = {"configurable": {"thread_id": "test"}}
 PLAN = SearchPlan(title_variants=["data analyst"], country="in", target_count=3)
 POSTING = Posting(
     id="1",
@@ -78,6 +84,7 @@ def test_clear_request_never_pauses_and_reaches_end(mock_llm):
         "intake",
         "assess_clarity",
         "plan_search",
+        "approve_plan",
         "fetch_postings",
         "broaden",
         "fetch_postings",
@@ -295,7 +302,7 @@ def test_brief_has_python_numbers_and_is_saved(mock_llm, adzuna_response, sample
 @pytest.mark.parametrize(
     "draft, problem",
     [
-        (RuntimeError("down"), "the LLM call failed (RuntimeError); standard text used"),
+        (RuntimeError("down"), "the LLM call failed (RuntimeError: down); standard text used"),
         (None, "the LLM gave no answer; standard text used"),
     ],
 )
@@ -310,7 +317,7 @@ def test_brief_is_written_without_the_llm(mock_llm, adzuna_response, draft, prob
 def test_brief_survives_a_failed_save(mock_llm, adzuna_response, monkeypatch):
     monkeypatch.setattr(graph_module, "save_brief", Mock(side_effect=PermissionError("locked")))
     state = run_on_fixture(mock_llm, adzuna_response)
-    problem = "the brief could not be saved (PermissionError)"
+    problem = "the brief could not be saved (PermissionError: locked)"
     assert state["brief_path"] is None
     assert state["brief"]["run_notes"]["problems"] == [problem]
     assert state["errors"] == [f"write_brief: {problem}"]
@@ -341,13 +348,13 @@ def run_with_250_postings(mock_llm, job, skills):
     return state, extractor
 
 
-def test_250_postings_are_analysed_in_10_batches(mock_llm, adzuna_response):
+def test_250_postings_are_analysed_in_5_batches(mock_llm, adzuna_response):
     def skills(posting):
         return ["Postgres", "postgresql"] if int(posting["posting_id"]) < 100 else ["MS Excel"]
 
     state, extractor = run_with_250_postings(mock_llm, adzuna_response["results"][0], skills)
     batches = sent_batches(extractor)
-    assert [len(batch) for batch in batches] == [25] * 10
+    assert [len(batch) for batch in batches] == [50] * 5
     # Every posting is sent, and only once.
     assert sorted(int(i) for batch in batches for i in batch) == list(range(250))
 
@@ -362,7 +369,8 @@ def test_250_postings_are_analysed_in_10_batches(mock_llm, adzuna_response):
 
 
 def test_two_batches_run_at_once_and_never_more(mock_llm, monkeypatch, adzuna_response):
-    cache_jobs(FIXTURE_ARGS, many_jobs(adzuna_response["results"][0], 250))
+    # Ten batches. The number must be even, so that each one finds a partner below.
+    cache_jobs(FIXTURE_ARGS, many_jobs(adzuna_response["results"][0], 500))
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
     lock, running, seen = threading.Lock(), [], []
     # Each batch waits here for a second one, so this fails if they run one by one.
@@ -404,24 +412,25 @@ def test_every_llm_node_notes_the_fallback(mock_llm, monkeypatch):
 
 def test_one_failing_batch_is_skipped_and_noted(mock_llm, adzuna_response):
     def skills(posting):
-        if posting["posting_id"] == "30":
+        if posting["posting_id"] == "60":
             raise RuntimeError("down")
         return ["SQL"]
 
     state, _ = run_with_250_postings(mock_llm, adzuna_response["results"][0], skills)
     analysis = state["analysis"]
-    assert (analysis["posting_count"], analysis["analysed_count"]) == (250, 225)
+    assert (analysis["posting_count"], analysis["analysed_count"]) == (250, 200)
     assert analysis["failed_batches"] == [2]
     # The share is of the postings that were read, so it stays at 100%.
-    assert (analysis["top_skills"][0]["count"], analysis["top_skills"][0]["share"]) == (225, 1.0)
+    assert (analysis["top_skills"][0]["count"], analysis["top_skills"][0]["share"]) == (200, 1.0)
     note = (
-        "analyse_batch: batch 2: main model failed (RuntimeError), "
-        "using fallback model fake-model, fallback failed (RuntimeError); skipped 25 postings"
+        "analyse_batch: batch 2: main model failed (RuntimeError: down), "
+        "using fallback model fake-model, fallback failed (RuntimeError: down); "
+        "skipped 50 postings"
     )
     assert note in state["run_notes"]
     assert state["errors"][0] == note
     assert state["brief"]["run_notes"]["problems"][0] == note
-    assert "merge_skills: 225 of 250 postings analysed, 1 of 10 batches skipped" in (
+    assert "merge_skills: 200 of 250 postings analysed, 1 of 5 batches skipped" in (
         state["run_notes"]
     )
     assert state["brief"]
@@ -451,7 +460,7 @@ def test_second_request_does_not_inherit_skills(mock_llm):
     assert second["analysis"]["top_skills"] == []
 
 
-@pytest.mark.parametrize("count, sizes", [(1, [1]), (25, [25]), (26, [25, 1])])
+@pytest.mark.parametrize("count, sizes", [(1, [1]), (50, [50]), (51, [50, 1])])
 def test_send_batches_splits_postings(count, sizes):
     sends = send_batches({"postings": [POSTING] * count})
     assert {send.node for send in sends} == {"analyse_batch"}
@@ -464,8 +473,8 @@ def test_send_batches_without_postings_goes_to_merge():
 
 
 def test_analyse_notes_the_number_of_batches():
-    state = analyse({"postings": [POSTING] * 26})
-    assert state["run_notes"] == ["analyse: 26 postings in 2 batches"]
+    state = analyse({"postings": [POSTING] * 51})
+    assert state["run_notes"] == ["analyse: 51 postings in 2 batches"]
 
 
 def test_analyse_batch_notes_a_recovered_failure(monkeypatch):
@@ -477,7 +486,7 @@ def test_analyse_batch_notes_a_recovered_failure(monkeypatch):
     assert update == {
         "batch_results": [{"batch_number": 3, "items": [item]}],
         "run_notes": [
-            "analyse_batch: batch 3: main model failed (ZeroDivisionError), "
+            "analyse_batch: batch 3: main model failed (ZeroDivisionError: division by zero), "
             "using fallback model fake-model; then succeeded"
         ],
     }
@@ -502,7 +511,7 @@ def test_broaden_works_without_the_llm(mock_llm):
     mock_llm(CLEAR, broader=RuntimeError("down"))
     state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
     assert (state["search_plan"].where, state["search_plan"].max_days_old) == (None, 60)
-    assert "broaden: the LLM call failed (RuntimeError)" in state["errors"]
+    assert "broaden: the LLM call failed (RuntimeError: down)" in state["errors"]
     assert state["brief"]
 
 
@@ -668,3 +677,210 @@ def test_posting_accepts_adzuna_value_types():
     assert posting.id == "123"
     assert posting.salary_is_predicted is True
     assert posting.salary_min is None
+
+
+# The plan that plan_search makes from the mocked LLM's draft.
+FIRST_PLAN = SearchPlan(
+    title_variants=["data analyst", "bi analyst"], country="in", where="Bangalore"
+)
+EDIT_TEXT = "add MIS analyst, use 60 days"
+
+
+def plan_edit(**changes):
+    """Return the LLM's reply to an edit: the first plan with these changes."""
+    return PlanEdit(**(FIRST_PLAN.model_dump() | changes))
+
+
+GOOD_EDIT = plan_edit(title_variants=["data analyst", "mis analyst", "bi analyst"], max_days_old=60)
+GOOD_OUTCOME = (
+    "applied (title_variants: data analyst, bi analyst → data analyst, mis analyst, bi analyst; "
+    "max_days_old: 30 → 60)"
+)
+
+
+def start_for_approval(mock_llm, *edits):
+    """Run until the plan needs approval. Return the graph and the paused state."""
+    mock_llm(CLEAR, edits=edits)
+    graph = build_graph()
+    return graph, graph.invoke({"raw_request": "Data Analyst, Bangalore"}, APPROVAL_CONFIG)
+
+
+def reply_to(graph, text):
+    """Answer the plan approval."""
+    return graph.invoke(Command(resume=text), APPROVAL_CONFIG)
+
+
+def first_search(state):
+    """Return the plan as first used, which broadening replaces in the state."""
+    return next(note for note in state["run_notes"] if note.startswith("broaden: only"))
+
+
+def approval_notes(state):
+    """Return the approval notes without the node name, after checking the brief has them."""
+    prefix = "approve_plan: "
+    notes = [note.removeprefix(prefix) for note in state["run_notes"] if note.startswith(prefix)]
+    assert state["brief"]["run_notes"]["plan_review"] == notes
+    return notes
+
+
+@pytest.mark.parametrize("reply", ["approve", " YES ", "", "  "])
+def test_approved_plan_is_searched_unchanged(mock_llm, reply):
+    graph, paused = start_for_approval(mock_llm)
+    assert paused["__interrupt__"][0].value == {
+        "plan": FIRST_PLAN.model_dump(),
+        "message": "Approve, or describe changes",
+    }
+    # Nothing may be searched before the user agrees.
+    assert graph.get_state(APPROVAL_CONFIG).next == ("approve_plan",)
+    assert paused["fetch_attempts"] == 0
+
+    state = reply_to(graph, reply)
+    assert graph.get_state(APPROVAL_CONFIG).next == ()
+    assert approval_notes(state) == ["plan approved by the user"]
+    assert state["plan_edit_rounds"] == 0
+    assert "only 0 of 40 postings" in first_search(state)
+
+
+def test_one_edit_is_shown_again_and_then_approved(mock_llm):
+    graph, _ = start_for_approval(mock_llm, GOOD_EDIT)
+    paused = reply_to(graph, EDIT_TEXT)
+    payload = paused["__interrupt__"][0].value
+    assert payload["plan"]["title_variants"] == ["data analyst", "mis analyst", "bi analyst"]
+    assert payload["plan"]["max_days_old"] == 60
+    outcome = f"edit 1 '{EDIT_TEXT}': {GOOD_OUTCOME}"
+    assert payload["message"] == f"{outcome}. Approve, or describe changes"
+    assert paused["fetch_attempts"] == 0
+
+    state = reply_to(graph, "yes")
+    assert approval_notes(state) == [outcome, "plan approved by the user"]
+    assert state["search_plan"].title_variants[:3] == ["data analyst", "mis analyst", "bi analyst"]
+
+
+def test_edited_plan_reaches_the_search(mock_llm, adzuna_response):
+    args = FIXTURE_ARGS | {"max_days_old": 60}
+    cache_jobs(args, make_recent(adzuna_response["results"]))
+    mock_llm(CLEAR, edits=[plan_edit(max_days_old=60)], searches=[search_reply(args)])
+    graph = build_graph()
+    graph.invoke({"raw_request": "Data Analyst, Bangalore"}, APPROVAL_CONFIG)
+    reply_to(graph, "use 60 days")
+    state = reply_to(graph, "approve")
+    assert (state["fetch_attempts"], len(state["postings"])) == (1, 44)
+    assert state["brief"]["run_notes"]["time_window"].startswith("last 60 days")
+
+
+def test_invalid_edit_keeps_the_plan_and_says_why(mock_llm):
+    graph, _ = start_for_approval(mock_llm, plan_edit(max_days_old=365))
+    paused = reply_to(graph, "use a whole year")
+    payload = paused["__interrupt__"][0].value
+    outcome = (
+        "edit 1 'use a whole year': not applied, because max_days_old must be 1 to 90, not 365"
+    )
+    assert payload["plan"] == FIRST_PLAN.model_dump()
+    assert payload["message"] == f"{outcome}. Approve, or describe changes"
+    state = reply_to(graph, "approve")
+    assert approval_notes(state) == [outcome, "plan approved by the user"]
+
+
+def test_two_edits_then_continue_without_asking(mock_llm):
+    second = GOOD_EDIT.model_copy(update={"target_count": 100})
+    graph, _ = start_for_approval(mock_llm, GOOD_EDIT, second)
+    reply_to(graph, EDIT_TEXT)
+    state = reply_to(graph, "get 100 postings")
+    assert "__interrupt__" not in state
+    assert graph.get_state(APPROVAL_CONFIG).next == ()
+    assert approval_notes(state) == [
+        f"edit 1 '{EDIT_TEXT}': {GOOD_OUTCOME}",
+        "edit 2 'get 100 postings': applied (target_count: 40 → 100)",
+        "limit of 2 edit rounds reached; continued with this plan without asking again",
+    ]
+    assert "only 0 of 100 postings" in first_search(state)
+
+
+def test_each_edit_is_sent_to_the_llm_once(mock_llm, monkeypatch):
+    graph, _ = start_for_approval(mock_llm, GOOD_EDIT, GOOD_EDIT)
+    edited = Mock(wraps=graph_module.apply_edit)
+    monkeypatch.setattr(graph_module, "apply_edit", edited)
+    reply_to(graph, EDIT_TEXT)
+    # The whole node runs again on resume, which must not repeat the first edit.
+    reply_to(graph, "again")
+    assert [call.args[2] for call in edited.call_args_list] == [EDIT_TEXT, "again"]
+
+
+def test_auto_approve_never_pauses(mock_llm):
+    mock_llm(CLEAR)
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert "__interrupt__" not in state
+    assert approval_notes(state) == ["auto-approved: plan approval is switched off"]
+
+
+@pytest.mark.parametrize(
+    "edit, problem",
+    [
+        (RuntimeError("down"), "the LLM call failed (RuntimeError: down)"),
+        (None, "the LLM gave no answer"),
+    ],
+)
+def test_failed_edit_keeps_the_plan(mock_llm, edit, problem):
+    graph, _ = start_for_approval(mock_llm, edit)
+    paused = reply_to(graph, EDIT_TEXT)
+    assert paused["__interrupt__"][0].value["plan"] == FIRST_PLAN.model_dump()
+    state = reply_to(graph, "approve")
+    assert approval_notes(state)[0] == f"edit 1 '{EDIT_TEXT}': not applied, because {problem}"
+    assert f"approve_plan: {problem}" in state["errors"]
+
+
+def test_edit_without_effect_is_noted(mock_llm):
+    graph, _ = start_for_approval(mock_llm, plan_edit())
+    paused = reply_to(graph, "looks\nfine")
+    message = paused["__interrupt__"][0].value["message"]
+    assert message.startswith("edit 1 'looks fine': changed nothing. ")
+
+
+def test_edited_place_reaches_the_brief(mock_llm, samples_dir):
+    moved = plan_edit(where="London", country="gb", country_quote="London")
+    graph, _ = start_for_approval(mock_llm, moved)
+    reply_to(graph, "search London instead")
+    state = reply_to(graph, "approve")
+    assert (state["request"].location, state["request"].country) == ("London", "gb")
+    assert "in London" in state["brief"]["summary"]
+    assert "Bangalore" not in state["brief"]["summary"]
+    assert state["brief_path"] == str(samples_dir / "data-analyst-london")
+
+
+def test_broadening_does_not_ask_for_approval_again(mock_llm):
+    graph, _ = start_for_approval(mock_llm)
+    state = reply_to(graph, "approve")
+    assert state["fetch_attempts"] == 3
+    assert state["run_notes"].count("broaden: the wider plan was not sent for approval") == 2
+
+
+def test_second_request_needs_its_own_approval(mock_llm):
+    mock_llm(CLEAR, CLEAR, edits=[GOOD_EDIT, GOOD_EDIT])
+    graph = build_graph()
+    graph.invoke({"raw_request": "Data Analyst"}, APPROVAL_CONFIG)
+    reply_to(graph, EDIT_TEXT)
+    reply_to(graph, EDIT_TEXT)
+    paused = graph.invoke({"raw_request": "Data Analyst"}, APPROVAL_CONFIG)
+    assert paused["__interrupt__"][0].value["message"] == "Approve, or describe changes"
+    assert (paused["plan_edit_rounds"], paused["plan_review"]) == (0, [])
+    assert approval_notes(reply_to(graph, "approve")) == ["plan approved by the user"]
+
+
+@pytest.mark.parametrize(
+    "approved, rounds, expected",
+    [
+        (True, 0, "fetch_postings"),
+        (True, 1, "fetch_postings"),
+        (False, 1, "approve_plan"),
+        (False, 2, "fetch_postings"),  # not approved, but no rounds left
+    ],
+)
+def test_route_after_approval(approved, rounds, expected):
+    state = {"plan_approved": approved, "plan_edit_rounds": rounds}
+    assert route_after_approval(state) == expected
+
+
+def test_intake_lets_the_main_model_be_tried_again():
+    llm.mark_exhausted("main-model")
+    intake({"raw_request": "nurse"})
+    assert not llm.is_exhausted("main-model")

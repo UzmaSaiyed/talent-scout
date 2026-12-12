@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage
 from src import cli
 from src.clarity import ClarityCheck
 from src.graph import build_graph
+from src.planning import PlanEdit
 from src.state import HiringRequest, Posting
 from src.stats import NO_DOMINANT_EMPLOYER, recency, salary_summary
 from tests.conftest import (
@@ -49,7 +50,7 @@ def test_ask_user_returns_answers_in_order(monkeypatch):
 def test_run_agent_resumes_and_finishes_the_brief(monkeypatch, mock_llm):
     mock_llm(UNCLEAR, CLEAR)
     answer_with(monkeypatch, "Civil", "All of Texas")
-    state = cli.run_agent(build_graph(), "Engineer, Texas")
+    state = cli.run_agent(build_graph(), "Engineer, Texas", auto_approve=True)
     assert state["clarification_answers"] == ["Civil", "All of Texas"]
     assert state["request"] == CLEAR.request
     assert state["fetch_attempts"] == 3
@@ -60,7 +61,7 @@ def test_run_agent_resumes_and_finishes_the_brief(monkeypatch, mock_llm):
 def test_main_prints_request_without_asking(monkeypatch, mock_llm, capsys):
     mock_llm(CLEAR)
     answer_with(monkeypatch)
-    assert cli.main(["Civil Engineer, Texas"]) == 0
+    assert cli.main(["Civil Engineer, Texas", "--auto-approve"]) == 0
     output = capsys.readouterr().out
     assert printed_request(output)["role"] == "Civil Engineer"
     assert "assumption:" not in output
@@ -69,10 +70,22 @@ def test_main_prints_request_without_asking(monkeypatch, mock_llm, capsys):
 def test_main_shows_assumption_after_two_vague_rounds(monkeypatch, mock_llm, capsys):
     mock_llm(UNCLEAR, UNCLEAR, UNCLEAR)
     answer_with(monkeypatch, "dunno", "dunno", "dunno", "dunno")
-    assert cli.main(["Engineer"]) == 0
+    assert cli.main(["Engineer", "--auto-approve"]) == 0
     output = capsys.readouterr().out
     assert printed_request(output)["role"] == "Engineer"
     assert "assumption:" in output
+
+
+def test_main_shows_a_fatal_error_on_one_line(mock_llm, capsys):
+    mock_llm(RuntimeError("both models\nare down"))
+    assert cli.main(["Engineer"]) == 1
+    assert capsys.readouterr().out == "\nRun failed: RuntimeError: both models are down\n"
+
+
+def test_main_shows_a_fatal_error_in_full_if_verbose(mock_llm):
+    mock_llm(RuntimeError("down"))
+    with pytest.raises(RuntimeError, match="down"):
+        cli.main(["Engineer", "--verbose"])
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, EOFError])
@@ -82,14 +95,14 @@ def test_main_exits_cleanly_when_cancelled(monkeypatch, mock_llm, capsys, error)
 
     mock_llm(UNCLEAR)
     monkeypatch.setattr("builtins.input", cancel)
-    assert cli.main(["Engineer"]) == 1
+    assert cli.main(["Engineer", "--auto-approve"]) == 1
     assert "Cancelled" in capsys.readouterr().out
 
 
 def test_main_prints_search_report(mock_llm, adzuna_response, capsys):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
-    assert cli.main(["Data Analyst, Bangalore"]) == 0
+    assert cli.main(["Data Analyst, Bangalore", "--auto-approve"]) == 0
     output = capsys.readouterr().out
     assert "\nSearch plan:\n" in output and '"max_days_old": 30' in output
     assert (
@@ -109,7 +122,7 @@ def test_main_prints_search_report(mock_llm, adzuna_response, capsys):
 def test_main_prints_stats_after_postings(mock_llm, adzuna_response, capsys):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]), total=632)
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
-    cli.main(["Data Analyst, Bangalore"])
+    cli.main(["Data Analyst, Bangalore", "--auto-approve"])
     stats = capsys.readouterr().out.split("First 5 postings:\n")[1]
     assert "Market total on Adzuna: 632 (largest search: what='Data Analyst', " in stats
     assert (
@@ -125,7 +138,7 @@ def test_main_prints_stats_after_postings(mock_llm, adzuna_response, capsys):
 def test_main_prints_top_skills(mock_llm, adzuna_response, capsys):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
-    cli.main(["Data Analyst, Bangalore"])
+    cli.main(["Data Analyst, Bangalore", "--auto-approve"])
     assert (
         "Top skills (from 44 of 44 postings):\n"
         "- sql: 44 (100%) | Medium (44 postings, enough for High; 95% Wilson interval is "
@@ -138,7 +151,7 @@ def test_main_prints_top_skills(mock_llm, adzuna_response, capsys):
 def test_main_prints_the_brief_and_its_folder(mock_llm, adzuna_response, samples_dir, capsys):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
-    cli.main(["Civil Engineer, Texas"])
+    cli.main(["Civil Engineer, Texas", "--auto-approve"])
     output = capsys.readouterr().out
     folder = samples_dir / "civil-engineer-texas"
     assert (folder / "brief.md").read_text(encoding="utf-8") in output
@@ -152,16 +165,15 @@ def test_print_brief_without_a_saved_file(capsys):
     assert "saved to" not in output
 
 
-def test_main_shows_skipped_batches(mock_llm, adzuna_response, capsys):
+def test_main_shows_a_skipped_batch(mock_llm, adzuna_response, capsys):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     failing = skills_llm(lambda posting: 1 / 0)
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)], extractor=failing)
-    assert cli.main(["Data Analyst, Bangalore"]) == 0
+    assert cli.main(["Data Analyst, Bangalore", "--auto-approve"]) == 0
     output = capsys.readouterr().out
     assert "Top skills (from 0 of 44 postings):\n- none" in output
     problems = output.split("Problems:\n")[1]
-    assert "batch 1: " in problems and "skipped 25 postings" in problems
-    assert "batch 2: " in problems and "skipped 19 postings" in problems
+    assert "batch 1: " in problems and "skipped 44 postings" in problems
 
 
 def test_format_skill():
@@ -172,7 +184,7 @@ def test_format_skill():
 
 def test_main_prints_stats_without_postings(mock_llm, capsys):
     mock_llm(CLEAR)
-    assert cli.main(["Data Analyst, Bangalore"]) == 0
+    assert cli.main(["Data Analyst, Bangalore", "--auto-approve"]) == 0
     output = capsys.readouterr().out
     assert "Market total on Adzuna: unknown" in output
     assert "- median: not enough data" in output
@@ -226,7 +238,7 @@ def test_format_amount(value, currency, expected):
 
 def test_main_shows_widened_plan_and_problems(mock_llm, capsys):
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS | {"where": "unsaved"})])
-    cli.main(["Data Analyst, Bangalore"])
+    cli.main(["Data Analyst, Bangalore", "--auto-approve"])
     output = capsys.readouterr().out
     assert "Search plan (widened 2 times):" in output
     assert "max_days_old=30) -> failed" in output
@@ -238,13 +250,13 @@ def test_main_shows_widened_plan_and_problems(mock_llm, capsys):
 def test_main_says_when_the_plan_was_widened_once(mock_llm, adzuna_response, capsys):
     cache_jobs(FIXTURE_ARGS, make_recent(adzuna_response["results"]))
     mock_llm(CLEAR, searches=[*[AIMessage("done")] * 3, search_reply(FIXTURE_ARGS)])
-    cli.main(["Data Analyst, Bangalore"])
+    cli.main(["Data Analyst, Bangalore", "--auto-approve"])
     assert "Search plan (widened 1 time):" in capsys.readouterr().out
 
 
 def test_main_verbose_prints_run_notes(mock_llm, capsys):
     mock_llm(CLEAR, searches=[search_reply(FIXTURE_ARGS)])
-    cli.main(["Data Analyst, Bangalore", "--verbose"])
+    cli.main(["Data Analyst, Bangalore", "--verbose", "--auto-approve"])
     notes = capsys.readouterr().out.split("Run notes:\n")[1]
     assert "- intake: request received" in notes
     assert "- fetch_postings: attempt 1:" in notes
@@ -278,3 +290,47 @@ def test_format_posting_without_company_and_with_predicted_salary():
     assert cli.format_posting(posting) == (
         "Analyst | unknown company | salary: 10–20 | salary_is_predicted: True"
     )
+
+
+PLAN = {
+    "title_variants": ["data analyst", "bi analyst"],
+    "country": "in",
+    "where": None,
+    "max_days_old": 30,
+    "target_count": 40,
+}
+
+
+def test_ask_plan_lists_the_plan_and_returns_the_reply(monkeypatch, capsys):
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "use 60 days")
+    assert cli.ask_plan({"plan": PLAN, "message": "Approve?"}) == "use 60 days"
+    assert capsys.readouterr().out == (
+        "\nProposed search plan:\n"
+        "- Job titles, in search order: data analyst, bi analyst\n"
+        "- Country: IN\n"
+        "- Place: the whole country\n"
+        "- Maximum age of postings: 30 days\n"
+        "- Postings wanted: 40\n"
+    )
+    assert prompts == ["\nApprove? (Enter = approve)\n  > "]
+
+
+def test_main_asks_questions_and_then_for_approval(monkeypatch, mock_llm, capsys):
+    mock_llm(UNCLEAR, CLEAR, edits=[PlanEdit(**(PLAN | {"max_days_old": 45}))])
+    answer_with(monkeypatch, "Civil", "Austin", "use 45 days", "")
+    assert cli.main(["Engineer, Texas"]) == 0
+    output = capsys.readouterr().out
+    assert output.count("Proposed search plan:") == 2
+    assert "- Maximum age of postings: 45 days\n" in output
+    assert "- Plan review:\n  - edit 1 'use 45 days': applied (" in output
+    assert "  - plan approved by the user\n" in output
+
+
+def test_main_auto_approve_does_not_show_the_plan(monkeypatch, mock_llm, capsys):
+    mock_llm(CLEAR)
+    answer_with(monkeypatch)
+    assert cli.main(["Civil Engineer, Texas", "--auto-approve"]) == 0
+    output = capsys.readouterr().out
+    assert "Proposed search plan:" not in output
+    assert "auto-approved: plan approval is switched off" in output

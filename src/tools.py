@@ -203,8 +203,9 @@ def search_jobs(
         # It may have happened after a request, so count it rather than exceed the limit.
         return f"Error: search failed ({type(error).__name__})", failed_search(used_api=True)
     total = response.get("count", "unknown")
-    detail = "fixture, age limit not applied" if source == "fixture" else source
-    summary = f"{len(response['results'])} postings on page {page} of {total} matches ({detail})"
+    # Without the source: it changes from "API" to "cache" in a repeated run, and the changed
+    # prompt would then miss the LLM cache.
+    summary = f"{len(response['results'])} postings on page {page} of {total} matches"
     # None rather than 0 when missing, because 0 would mean there is no demand.
     count = response.get("count")
     return summary, {

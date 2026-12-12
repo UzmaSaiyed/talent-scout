@@ -69,6 +69,7 @@ def test_markdown_shows_every_part():
     notes = RunNotes(
         questions_asked=["Which city?", "Level?"],
         answers_given=["Austin", " "],
+        plan_review=["plan approved by the user"],
         data_source="Adzuna job postings, Austin",
         time_window="last 30 days",
         postings_analysed=44,
@@ -88,6 +89,8 @@ def test_markdown_shows_every_part():
         "- API calls: 2",
         "  - Which city? → Austin",
         "  - Level? → (no answer)",
+        "- Plan review:",
+        "  - plan approved by the user",
         "  - country unknown",
         "- Problems: none",
     ):

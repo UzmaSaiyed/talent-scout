@@ -9,7 +9,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, ValidationError
 
-from src.llm import describe_error
+from src.llm import DailyQuotaError, describe_error, quota_notes
 from src.state import Posting
 
 # The model answered, but not in the form we asked for. Telling it what was wrong can help.
@@ -119,14 +119,18 @@ def extract_batch(
         # worth sending back to it.
         if name == "main model retry" and not isinstance(last_error, INVALID_OUTPUT):
             continue
-        if name == "fallback":
+        # A daily-quota switch has its own note, which is made only once per run.
+        if name == "fallback" and not isinstance(last_error, DailyQuotaError):
             notes.append(f"using fallback model {fallback.model}")
         try:
             return Extraction(ask(model, messages, postings), notes)
         # One batch must not end the run, whatever went wrong with it.
         except Exception as error:
             last_error = error
-            notes.append(f"{name} failed ({describe_error(error)})")
+            if isinstance(error, DailyQuotaError) and name != "fallback":
+                notes.extend(quota_notes(error, fallback.model))
+            else:
+                notes.append(f"{name} failed ({describe_error(error)})")
             if isinstance(error, INVALID_OUTPUT):
                 messages = [*extract_messages(postings), retry_message(error)]
     return Extraction(None, notes)

@@ -1,10 +1,13 @@
 from datetime import timedelta
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.load import dumps
+from langchain_core.messages import AIMessage, ToolMessage
 
 from src.fetch import (
+    SearchResults,
     dedupe,
+    execute_call,
     filter_recent,
     filter_relevant,
     keywords,
@@ -277,12 +280,51 @@ def test_run_searches_asks_a_model_that_stops_early_to_continue(monkeypatch):
 
 def test_run_searches_keeps_results_when_llm_fails():
     plan = PLAN.model_copy(update={"title_variants": ["data analyst", "bi analyst"]})
-    llm = tool_llm(search_reply(FIXTURE_ARGS), RuntimeError("secret"))
+    llm = tool_llm(search_reply(FIXTURE_ARGS), RuntimeError("down"))
     results = run_searches(llm, plan, lambda jobs: 0)
     assert len(results.raw_jobs) == 50
-    assert results.errors == ["the LLM call failed (RuntimeError)"]
+    assert results.errors == ["the LLM call failed (RuntimeError: down)"]
 
 
 def test_run_searches_records_when_model_makes_no_calls():
     results = run_searches(tool_llm(), PLAN, len)
     assert results.errors == ["the model made no usable search calls"]
+
+
+def test_execute_call_shortens_errors_only_in_the_log():
+    results = SearchResults()
+    call = {"name": "search_jobs", "args": {}, "id": "1", "type": "tool_call"}
+    message = execute_call(call, results)
+    assert len(message.content) > 110
+    assert results.errors == [f"search_jobs({{}}) -> {message.content[:100]}…"]
+
+
+@pytest.mark.parametrize(
+    "source, detail",
+    [("API", "API"), ("cache", "cache"), ("fixture", "fixture, age limit not applied")],
+)
+def test_source_is_logged_but_not_sent_to_the_model(monkeypatch, source, detail):
+    use_source(monkeypatch, source)
+    results = SearchResults()
+    call = {"name": "search_jobs", "args": FIXTURE_ARGS, "id": "1", "type": "tool_call"}
+    message = execute_call(call, results)
+    assert source not in message.content
+    assert results.notes[0].endswith(f"{message.content} ({detail})")
+
+
+def test_run_searches_sends_the_same_prompt_in_a_cached_run(monkeypatch):
+    prompts = []
+    for source, cost in (("API", {}), ("cache", {"total_cost": 0})):
+        use_source(monkeypatch, source)
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        reply = search_reply(FIXTURE_ARGS).model_copy(update={"usage_metadata": usage | cost})
+        llm = tool_llm(reply)
+        plan = PLAN.model_copy(update={"title_variants": ["data analyst", "bi analyst"]})
+        # No posting counts as usable, so the model is called again after the search.
+        run_searches(llm, plan, lambda raw_jobs: 0)
+        sent = llm.bind_tools.return_value.invoke.call_args.args[0]
+        # LangChain leaves the random IDs out of the cache key as well.
+        prompts.append([message.model_copy(update={"id": None}) for message in sent])
+    # Compared in the form that LangChain uses for the cache key.
+    assert dumps(prompts[0]) == dumps(prompts[1])
+    assert any(isinstance(message, ToolMessage) for message in prompts[0])
