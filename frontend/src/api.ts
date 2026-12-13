@@ -10,6 +10,21 @@ export const UNREACHABLE =
   "Could not get an answer from the server. Please check that it is running, and try again.";
 export const UNEXPECTED = "Something went wrong on the server. Please try again.";
 
+const USER_ID_KEY = "talent-scout-user-id";
+const DEMO_USER = "demo-user";
+
+/** Whose saved preferences to use. The demo has no login, so everyone starts as the same user. */
+export function getUserId(): string {
+  try {
+    const saved = localStorage.getItem(USER_ID_KEY);
+    if (saved) return saved;
+    localStorage.setItem(USER_ID_KEY, DEMO_USER);
+  } catch {
+    // Some browsers block storage, for example in private windows. The run works without it.
+  }
+  return DEMO_USER;
+}
+
 /** A refused request. The page explains some of the statuses in its own way. */
 export class ApiError extends Error {
   constructor(
@@ -44,7 +59,7 @@ async function post(path: string, body: object): Promise<RunResponse> {
 }
 
 export function startRun(request: string): Promise<RunResponse> {
-  return post("/runs", { request });
+  return post("/runs", { request, user_id: getUserId() });
 }
 
 export function resumeRun(threadId: string, answer: Answer): Promise<RunResponse> {

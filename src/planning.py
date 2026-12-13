@@ -142,11 +142,19 @@ def build_plan(request: HiringRequest, draft: PlanDraft) -> tuple[SearchPlan, li
     if country is None:
         country = DEFAULT_COUNTRY
         assumptions.append(f"assumption: country unknown; searching {DEFAULT_COUNTRY!r}")
-    # The age limit and target keep their defaults, so the LLM cannot change them.
+    # The target and, unless the user gave one, the age limit keep their defaults. The draft has
+    # neither, so the planning LLM cannot change them.
     plan = SearchPlan(
         title_variants=draft.title_variants, country=country, where=draft.where or None
     )
-    return plan, assumptions
+    days = request.max_days_old
+    if days is None:
+        return plan, assumptions
+    problems = limit_problem("max_days_old", days, MAX_DAYS_OLD_LIMITS)
+    if problems:
+        assumptions.append(f"assumption: {problems[0]}; searching {plan.max_days_old} days")
+        return plan, assumptions
+    return plan.model_copy(update={"max_days_old": days}), assumptions
 
 
 def add_titles(known: list[str], extra: list[str]) -> list[str]:

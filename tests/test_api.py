@@ -5,9 +5,11 @@ from google.genai.errors import ClientError
 
 from src import access, api
 from src.clarity import ClarityCheck
+from src.graph import build_graph
 from src.llm import DailyQuotaError
 from src.planning import PlanEdit
 from src.state import HiringRequest
+from src.store import ROOT, open_store
 from tests.conftest import FIXTURE_ARGS, cache_jobs, make_recent, search_reply
 
 CLEAR = ClarityCheck(
@@ -35,6 +37,8 @@ EDITED_PLAN = PlanEdit(
 def client(monkeypatch):
     """Return a client without runs from earlier tests."""
     monkeypatch.setattr(api, "runs", {})
+    # The module's own graph was built with the real store, before store_path redirected it.
+    monkeypatch.setattr(api, "graph", build_graph(open_store()))
     monkeypatch.setattr(api, "daily_limit", access.DailyLimit())
     # A developer's own .env must not change the tests.
     monkeypatch.setattr(access, "dotenv_values", lambda path: {})
@@ -271,3 +275,33 @@ def test_allowed_origins(monkeypatch, environment, dotenv, expected):
     monkeypatch.setenv("FRONTEND_URL", environment)
     monkeypatch.setattr(access, "dotenv_values", lambda path: dotenv)
     assert api.allowed_origins() == ["http://localhost:5173", *expected]
+
+
+def test_preferences_are_kept_per_user_across_runs(client, mock_llm, monkeypatch):
+    request = CLEAR.request.model_copy(update={"currency": "USD"})
+    mock_llm(UNCLEAR, CLEAR.model_copy(update={"request": request}), CLEAR, CLEAR)
+    paused = start(client, "Engineer", auto_approve=True, user_id="ana")
+    # Saved only after the pause, so the resumed run still knows its user.
+    resume(client, paused, ["Data, in USD", "Bangalore"])
+
+    def used(user_id):
+        body = start(client, auto_approve=True, user_id=user_id)
+        return body["brief"]["json"]["run_notes"]["preferences_used"]
+
+    # A new graph on the same file, as after a restart of the server.
+    monkeypatch.setattr(api, "graph", build_graph(open_store()))
+    assert used("ana") == ["currency=USD"]
+    assert used("ben") == []
+
+
+@pytest.mark.parametrize("user_id", ["", "a.b", "a b", "x" * 65, "ana\n"])
+def test_invalid_user_id_is_rejected(client, user_id):
+    response = client.post("/runs", json={"request": "Nurse", "user_id": user_id})
+    assert response.status_code == 422
+    assert response.json()["detail"].startswith("Please check 'user_id': ")
+    assert api.runs == {}
+
+
+def test_module_graph_uses_the_persistent_store():
+    # Imported before any fixture ran, so this is the store that a real server uses.
+    assert api.graph.store.path == ROOT / "cache" / "store.sqlite"

@@ -30,6 +30,15 @@ everything else null. Never guess. The one exception is "country": infer its two
 ISO code from the location, e.g. "us", "in" or "gb". Leave it null if there is no location
 or the country is uncertain.
 
+Some details are saved as the user's preferences, so fill them in only if the user states them:
+- request.currency: the ISO code of a currency the user names, e.g. "USD". Never infer it from
+  the location.
+- request.max_days_old: how many days back to search, if the user says so, e.g. 60 for "last 60
+  days" or "past two months".
+- default_country: the two-letter ISO code, only if the user says which country to use in
+  general, e.g. "my default country is India" or "always search the US". A location to hire in
+  is not a default country.
+
 Example 1
 Request: Engineer, Texas
 is_clear: false
@@ -55,6 +64,15 @@ is_clear: false
 questions: ["Which city: Houston, Dallas, Austin, or all of Texas?"]
 reasons: ["'texas city' does not say which city"]
 request: {"role": "Civil Engineer", "location": "Texas", "country": "us"}
+
+Example 4
+Request: Data Analyst, Bangalore, in USD, last 60 days
+is_clear: true
+questions: []
+reasons: ["Specific role and a single city"]
+request: {"role": "Data Analyst", "location": "Bangalore", "country": "in", "currency": "USD",
+"max_days_old": 60}
+default_country: null
 """
 
 
@@ -70,6 +88,12 @@ class ClarityCheck(BaseModel):
     reasons: list[str] = Field(description="Why the request is or is not clear")
     request: HiringRequest = Field(
         description="Only the details the user gave, plus the country inferred from them"
+    )
+    # Apart from request.country, which is usually inferred and so says nothing about later runs.
+    # Not validated here, because a bad value must not end the run.
+    default_country: str | None = Field(
+        default=None,
+        description="ISO code of the country the user wants by default, or null if not stated",
     )
 
     @model_validator(mode="after")

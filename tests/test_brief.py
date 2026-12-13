@@ -33,6 +33,7 @@ from src.brief import (
     missing_problem,
     no_dominance_text,
     no_postings_text,
+    notes_after,
     partial_pay_text,
     pay_evidence,
     pay_is_clear,
@@ -137,9 +138,15 @@ def make_state(stats=None, skills=("sql", "aws s3", "excel"), **changes):
         "questions_asked": ["Which city?"],
         "answers_given": ["Bangalore"],
         "plan_review": ["plan approved by the user"],
+        "preferences_used": ["currency=USD"],
         "tool_calls": [tool_call("API"), tool_call(None, 0, True)],
         "fetch_attempts": 1,
-        "run_notes": ["intake: request received", "assumption: country unknown; searching 'in'"],
+        "run_notes": [
+            "intake: request received",
+            "saved preference: max_days_old=45",
+            "used saved preference: currency=USD",
+            "assumption: country unknown; searching 'in'",
+        ],
         "errors": ["fetch_postings: one search failed"],
     } | changes
 
@@ -189,6 +196,8 @@ def test_python_overwrites_everything_but_the_text():
         "questions_asked": ["Which city?"],
         "answers_given": ["Bangalore"],
         "plan_review": ["plan approved by the user"],
+        "preferences_saved": ["max_days_old=45"],
+        "preferences_used": ["currency=USD"],
         "data_source": "Adzuna job postings, the whole country (IN)",
         "time_window": "last 30 days (postings dated 2026-11-13 to 2026-12-12)",
         "postings_analysed": 40,
@@ -562,6 +571,11 @@ def test_default_assumptions_are_always_listed():
     assert all(word in text for word in ("annualised", "lower bound", "only source", "predicted"))
 
 
+def test_notes_after():
+    state = {"run_notes": ["saved preference: a=1", "used saved preference: b=2", "other"]}
+    assert notes_after(state, "saved preference: ") == ["a=1"]
+
+
 @pytest.mark.parametrize(
     "calls, api_calls, cached",
     [
@@ -813,3 +827,10 @@ def test_prompt_bans_filler_and_shows_examples():
 def test_run_notes_are_optional_for_the_llm():
     schema = MarketBrief.model_json_schema()
     assert "run_notes" not in schema["required"]
+
+
+def test_brief_prompt_leaves_out_the_requested_age_limit():
+    # After broadening it can differ from {window}, which holds the final limit.
+    request = HiringRequest(role="Nurse", currency="USD", max_days_old=45)
+    _, human = brief_messages(make_state(request=request))
+    assert json.loads(human.content)["request"] == {"role": "Nurse", "currency": "USD"}

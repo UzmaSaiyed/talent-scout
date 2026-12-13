@@ -1,5 +1,5 @@
-import { expect, test, vi } from "vitest";
-import { resumeRun, startRun, UNEXPECTED, UNREACHABLE } from "./api";
+import { beforeEach, expect, test, vi } from "vitest";
+import { getUserId, resumeRun, startRun, UNEXPECTED, UNREACHABLE } from "./api";
 import type { Answer } from "./types";
 
 function mockFetch(body: string, status = 200) {
@@ -7,6 +7,8 @@ function mockFetch(body: string, status = 200) {
   vi.stubGlobal("fetch", mock);
   return mock;
 }
+
+beforeEach(() => localStorage.clear());
 
 const DONE = JSON.stringify({ thread_id: "t1", status: "done" });
 
@@ -16,7 +18,22 @@ test("startRun posts the request", async () => {
   const [url, options] = mock.mock.calls[0];
   expect(url).toBe("http://api.test/runs");
   expect(options.method).toBe("POST");
-  expect(options.body).toBe('{"request":"Data Analyst"}');
+  expect(options.body).toBe('{"request":"Data Analyst","user_id":"demo-user"}');
+});
+
+test("the user ID is saved in the browser and read from there", () => {
+  expect(getUserId()).toBe("demo-user");
+  expect(localStorage.getItem("talent-scout-user-id")).toBe("demo-user");
+  localStorage.setItem("talent-scout-user-id", "ana");
+  expect(getUserId()).toBe("ana");
+});
+
+test("the user ID works without browser storage", () => {
+  const blocked = () => {
+    throw new Error("blocked");
+  };
+  vi.stubGlobal("localStorage", { getItem: blocked, setItem: blocked });
+  expect(getUserId()).toBe("demo-user");
 });
 
 test.each<{ answer: Answer }>([{ answer: "approve" }, { answer: ["Data", "Bangalore"] }])(

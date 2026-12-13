@@ -75,6 +75,8 @@ def test_markdown_shows_every_part():
         time_window="last 30 days",
         postings_analysed=44,
         api_calls=2,
+        preferences_saved=["max_days_old=45"],
+        preferences_used=["currency=USD"],
         assumptions=["country unknown"],
     )
     text = to_markdown(DEFAULT_DRAFT.model_copy(update={"run_notes": notes}))
@@ -92,6 +94,9 @@ def test_markdown_shows_every_part():
         "  - Level? → (no answer)",
         "- Plan review:",
         "  - plan approved by the user",
+        "- Saved preferences:",
+        "  - saved: max_days_old=45",
+        "  - used: currency=USD",
         "  - country unknown",
         "- Problems: none",
     ):

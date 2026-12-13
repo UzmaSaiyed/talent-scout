@@ -58,6 +58,21 @@ def test_build_plan_country(known, guessed, expected, assumed):
     assert all(text.startswith("assumption:") for text in assumptions)
 
 
+@pytest.mark.parametrize("days, expected", [(1, 1), (60, 60), (90, 90)])
+def test_build_plan_uses_the_requested_age_limit(days, expected):
+    plan, assumptions = build_plan(HiringRequest(country="in", max_days_old=days), draft())
+    assert (plan.max_days_old, assumptions) == (expected, [])
+
+
+@pytest.mark.parametrize("days", [0, 365])
+def test_build_plan_rejects_an_impossible_age_limit(days):
+    plan, assumptions = build_plan(HiringRequest(country="in", max_days_old=days), draft())
+    assert plan.max_days_old == 30
+    assert assumptions == [
+        f"assumption: max_days_old must be 1 to 90, not {days}; searching 30 days"
+    ]
+
+
 def test_build_plan_treats_empty_where_as_whole_country():
     assert build_plan(HiringRequest(), draft(where=""))[0].where is None
 

@@ -1,11 +1,14 @@
 import json
+import sqlite3
 import threading
 from datetime import timedelta
 from itertools import groupby
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
+from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 
 from src import graph as graph_module
@@ -25,10 +28,12 @@ from src.graph import (
     route_after_clarity,
     route_after_fetch,
     send_batches,
+    try_preferences,
     utc_now,
 )
 from src.planning import BroadenDraft, PlanDraft, PlanEdit
 from src.state import HiringRequest, Posting, SearchPlan
+from src.store import open_store
 from tests.conftest import (
     FIXTURE_ARGS,
     NOW,
@@ -934,5 +939,138 @@ def test_route_after_approval(approved, rounds, expected):
 
 def test_intake_lets_the_main_model_be_tried_again():
     llm.mark_exhausted("main-model")
-    intake({"raw_request": "nurse"})
+    intake({"raw_request": "nurse"}, CONFIG, store=InMemoryStore())
     assert not llm.is_exhausted("main-model")
+
+
+def stated(default_country=None, **details):
+    """Return the check of "Data Analyst, Bangalore" in which the user also states details."""
+    request = HiringRequest(role="Data Analyst", location="Bangalore", country="in", **details)
+    return ClarityCheck(
+        is_clear=True, reasons=["ok"], request=request, default_country=default_country
+    )
+
+
+def run_as(graph, user_id, text="Data Analyst, Bangalore"):
+    """Make a run on a new thread, so that only the store can connect it to the others."""
+    config = {
+        "configurable": {
+            "thread_id": str(uuid4()), "require_plan_approval": False, "user_id": user_id
+        }
+    }
+    return graph.invoke({"raw_request": text}, config)
+
+
+def preference_notes(state):
+    return [note for note in state["run_notes"] if "saved preference: " in note]
+
+
+def test_stated_currency_is_used_in_the_same_users_next_run(mock_llm):
+    mock_llm(stated(currency="USD"), stated())
+    graph = build_graph()
+    first = run_as(graph, "ana", "Data Analyst, Bangalore, in USD")
+    assert preference_notes(first) == ["saved preference: currency=USD"]
+    assert first["brief"]["run_notes"]["preferences_saved"] == ["currency=USD"]
+    assert first["brief"]["run_notes"]["preferences_used"] == []
+
+    second = run_as(graph, "ana")
+    assert second["request"].currency == "USD"
+    assert preference_notes(second) == ["used saved preference: currency=USD"]
+    assert second["brief"]["run_notes"]["preferences_saved"] == []
+    assert second["brief"]["run_notes"]["preferences_used"] == ["currency=USD"]
+
+
+@pytest.mark.parametrize("other_user", ["ben", None])
+def test_preferences_do_not_reach_another_user(mock_llm, other_user):
+    mock_llm(stated(currency="USD"), stated())
+    graph = build_graph()
+    run_as(graph, "ana")
+    state = run_as(graph, other_user)
+    assert state["request"].currency is None
+    assert preference_notes(state) == []
+    assert state["brief"]["run_notes"]["preferences_used"] == []
+
+
+def test_without_a_user_nothing_is_saved(mock_llm):
+    mock_llm(stated(currency="USD"))
+    store = InMemoryStore()
+    state = run_as(build_graph(store), None)
+    assert state["request"].currency == "USD"
+    assert preference_notes(state) == []
+    assert store.search(("preferences",)) == []
+
+
+def test_stated_currency_replaces_the_saved_one(mock_llm):
+    mock_llm(stated(currency="USD"), stated(currency="EUR"), stated())
+    graph = build_graph()
+    run_as(graph, "ana")
+    second = run_as(graph, "ana")
+    assert second["request"].currency == "EUR"
+    assert preference_notes(second) == ["saved preference: currency=EUR"]
+    assert run_as(graph, "ana")["request"].currency == "EUR"
+
+
+def test_saved_age_limit_reaches_the_plan(mock_llm):
+    mock_llm(stated(max_days_old=45), stated())
+    graph = build_graph()
+    for _ in range(2):
+        state = run_as(graph, "ana")
+        plan = next(n for n in state["run_notes"] if n.startswith("plan_search: {"))
+        assert '"max_days_old":45' in plan
+    assert preference_notes(state) == ["used saved preference: max_days_old=45"]
+
+
+def test_only_a_stated_default_country_is_saved(mock_llm):
+    nowhere = ClarityCheck(
+        is_clear=True, reasons=["ok"], request=HiringRequest(role="Nurse", remote=True)
+    )
+    remote_uk = nowhere.model_copy(update={"default_country": "UK"})
+    mock_llm(stated(), nowhere, remote_uk, nowhere)
+    graph = build_graph()
+    # "in" was only inferred from Bangalore.
+    assert preference_notes(run_as(graph, "ana")) == []
+    assert run_as(graph, "ana")["request"].country is None
+    # A default stated now already counts for this run.
+    third = run_as(graph, "ana")
+    assert preference_notes(third) == [
+        "saved preference: country=gb", "used saved preference: country=gb"
+    ]
+    assert third["search_plan"].country == "gb"
+    assert run_as(graph, "ana")["search_plan"].country == "gb"
+
+
+def test_preference_stated_in_an_answer_is_saved_once(mock_llm):
+    mock_llm(UNCLEAR, stated(currency="USD"))
+    store = InMemoryStore()
+    graph = build_graph(store)
+    config = {"configurable": CONFIG["configurable"] | {"user_id": "ana"}}
+    graph.invoke({"raw_request": "Engineer, Texas"}, config)
+    state = graph.invoke(Command(resume=["Data, in USD", "Bangalore"]), config)
+    assert preference_notes(state) == ["saved preference: currency=USD"]
+    assert store.get(("preferences", "ana"), "currency").value == {"value": "USD"}
+
+
+def test_damaged_store_does_not_end_the_run(mock_llm, store_path):
+    store_path.write_text("this is not a database, " * 50)
+    mock_llm(stated(currency="USD"))
+    state = run_as(build_graph(open_store()), "ana")
+    assert state["request"].currency == "USD"
+    assert preference_notes(state) == []
+    problem = "saved preferences are not available (DatabaseError: file is not a database)"
+    expected = [f"intake: {problem}", f"assess_clarity: {problem}"]
+    assert state["errors"][:2] == expected
+    assert state["brief"]["run_notes"]["problems"][:2] == expected
+    assert set(expected) <= set(state["run_notes"])
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("locked"), OSError("locked")])
+def test_try_preferences_returns_the_problem(error):
+    preferences, problems = try_preferences(Mock(side_effect=error))
+    assert preferences == {}
+    assert problems == [
+        f"saved preferences are not available ({type(error).__name__}: locked)"
+    ]
+
+
+def test_try_preferences_passes_the_arguments_on():
+    assert try_preferences(lambda *args: {"args": args}, 1, 2) == ({"args": (1, 2)}, [])

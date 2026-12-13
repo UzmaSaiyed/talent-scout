@@ -45,6 +45,30 @@ Open http://localhost:5173. The port is fixed, because the API only accepts call
 If the API runs elsewhere, copy `frontend/.env.example` to `frontend/.env` and set `VITE_API_URL`.
 The value is built into the site, so restart `npm run dev` or build again after changing it.
 
+## Saved preferences
+
+The agent remembers three preferences per user, and uses them when a later request leaves them out:
+
+| Preference | Saved when the request or an answer says, for example |
+| --- | --- |
+| Currency | "in USD" |
+| Maximum age of postings | "last 60 days" (1 to 90) |
+| Default country | "always search the US". A place to hire in does not count. |
+
+So after "Data Analyst, Bangalore, in USD", the request "Data Analyst, Bangalore" also asks for USD.
+What the request says always wins. Under "Saved preferences", the brief lists what this run saved (only new or changed
+values) and what it used from earlier runs. Salaries
+are not converted: the brief says so if they are in another currency than the one asked for.
+
+The user is named by `user_id` in the body of `POST /runs`, or by `--user` on the command line.
+Without one, nothing is saved. The website always uses `demo-user`, kept in the browser's
+localStorage.
+
+The preferences are kept in `cache/store.sqlite`, which the command line and the API share, so they
+outlive each command and each restart. Delete the file to forget them all. `src/store.py` is a small
+store with LangGraph's `put` and `get` interface. Production would pass a Postgres-backed store to
+`build_graph(store=...)` instead, such as LangGraph's `PostgresStore`.
+
 ## Deployment
 
 Both parts run on [Render](https://render.com) for free: the API as a web service, described in
@@ -90,4 +114,7 @@ the site is public, so never put a key there.
 - **The daily limit is not exact.** The count is also in memory, so it starts at zero after every
   restart. Set quotas in the Google and Adzuna accounts if you need a strict limit.
 - **Anyone with the link can start runs**, so a single visitor can use up the day's runs.
+- **Saved preferences are shared and not protected.** All visitors of the website are `demo-user`,
+  so one visitor's "in USD" also applies to the next. The API does not check who sends a `user_id`.
+  Render's free plan has no permanent disk, so there every restart and deployment clears them.
 - **Use one worker.** A second process would not know the runs of the first.

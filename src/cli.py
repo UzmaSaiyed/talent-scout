@@ -1,7 +1,7 @@
 """Run the agent from the terminal.
 
 Usage: python -m src.cli "Data Analyst, Bangalore" [--verbose] [--auto-approve]
-       [--save-sample NAME]
+       [--save-sample NAME] [--user ID]
 Pauses for answers if the request is unclear, and for approval of the search plan.
 Prints the search, the postings, their skills and statistics, and then the brief, which is
 also saved in output/<slug>/, or in samples/<name>/ with --save-sample.
@@ -19,10 +19,12 @@ from langgraph.types import Command
 from src.brief import MarketBrief
 from src.graph import build_graph
 from src.llm import describe_error
+from src.memory import USER_ID_PATTERN
 from src.planning import describe_value
 from src.render import to_markdown
 from src.state import AgentState, Posting
 from src.stats import NO_DOMINANT_EMPLOYER
+from src.store import open_store
 
 POSTINGS_SHOWN = 5
 
@@ -55,6 +57,7 @@ def run_agent(
     raw_request: str,
     auto_approve: bool = False,
     sample_name: str | None = None,
+    user_id: str | None = None,
 ) -> AgentState:
     """Run the graph to the end, asking the user when it pauses."""
     # Resuming only works on the same thread, so every call shares this config.
@@ -63,6 +66,7 @@ def run_agent(
             "thread_id": str(uuid4()),
             "require_plan_approval": not auto_approve,
             "sample_name": sample_name,
+            "user_id": user_id,
         }
     }
     next_input: Any = {"raw_request": raw_request}
@@ -228,6 +232,15 @@ def parse_sample_name(text: str) -> str:
     return text
 
 
+def parse_user_id(text: str) -> str:
+    """Check the ID given with --user."""
+    if not re.fullmatch(USER_ID_PATTERN, text):
+        raise argparse.ArgumentTypeError(
+            "use 1 to 64 letters, digits, hyphens and underscores"
+        )
+    return text
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse the arguments, run the agent, and print the result."""
     parser = argparse.ArgumentParser(description="Talent Market Scout")
@@ -244,13 +257,22 @@ def main(argv: list[str] | None = None) -> int:
         type=parse_sample_name,
         help="save the brief in samples/NAME/ instead of output/",
     )
+    parser.add_argument(
+        "--user",
+        metavar="ID",
+        type=parse_user_id,
+        help="whose preferences to use and save (kept in cache/store.sqlite)",
+    )
     args = parser.parse_args(argv)
 
     # Postings can hold characters that a Windows console encoding lacks, which would
     # otherwise crash the report.
     sys.stdout.reconfigure(errors="replace")
     try:
-        state = run_agent(build_graph(), args.request, args.auto_approve, args.save_sample)
+        graph = build_graph(open_store())
+        state = run_agent(
+            graph, args.request, args.auto_approve, args.save_sample, args.user
+        )
     except (KeyboardInterrupt, EOFError):
         print("\nCancelled.")
         return 1

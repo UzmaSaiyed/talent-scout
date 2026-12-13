@@ -4,6 +4,8 @@ Print the diagram with: python -m src.graph
 """
 
 import math
+import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -12,6 +14,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.store.base import BaseStore
+from langgraph.store.memory import InMemoryStore
 from langgraph.types import Overwrite, Send, interrupt
 
 from src.brief import MarketBrief, brief_messages, build_brief
@@ -26,6 +30,13 @@ from src.fetch import (
     titles_for_attempt,
 )
 from src.llm import describe_error, get_llm, get_models, start_run
+from src.memory import (
+    describe_preferences,
+    fill_request,
+    get_user_id,
+    load_preferences,
+    save_preferences,
+)
 from src.planning import (
     BroadenDraft,
     PlanDraft,
@@ -75,14 +86,31 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def intake(state: AgentState) -> AgentState:
-    """Set every per-request field to its starting value."""
+def try_preferences(
+    action: Callable[..., dict[str, Any]], *args: Any
+) -> tuple[dict[str, Any], list[str]]:
+    """Load or save preferences. Returns them, or none and the problem if the store fails."""
+    try:
+        return action(*args), []
+    # The store is a file, which can be locked or damaged. The run works without preferences.
+    except (sqlite3.Error, OSError) as error:
+        return {}, [f"saved preferences are not available ({describe_error(error)})"]
+
+
+def intake(state: AgentState, config: RunnableConfig, *, store: BaseStore) -> AgentState:
+    """Set every per-request field to its starting value, and load the user's preferences."""
     # The daily quota may have been renewed since the last request in this process.
     start_run()
+    preferences, problems = try_preferences(load_preferences, store, get_user_id(config))
+    problems = [f"intake: {problem}" for problem in problems]
     # Without this, a second request on the same thread would inherit the first one's
     # details and have no question rounds or fetch attempts left.
     return {
         "request": HiringRequest(),
+        # Only loaded here. plan_search applies them, because the request has not been read yet,
+        # so nobody knows what it leaves out.
+        "saved_preferences": preferences,
+        "preferences_used": [],
         "clarification_questions": [],
         "clarification_answers": [],
         "clarification_rounds": 0,
@@ -98,13 +126,16 @@ def intake(state: AgentState) -> AgentState:
         "fetch_attempts": 0,
         # These only ever grow, so without Overwrite the second brief would also report the
         # first request's assumptions and problems.
-        "run_notes": Overwrite(["intake: request received"]),
-        "errors": Overwrite([]),
+        "run_notes": Overwrite(["intake: request received", *problems]),
+        "errors": Overwrite(problems),
     }
 
 
-def assess_clarity(state: AgentState) -> AgentState:
-    """Ask the LLM whether the request is clear, and collect the details given."""
+def assess_clarity(state: AgentState, config: RunnableConfig, *, store: BaseStore) -> AgentState:
+    """Ask the LLM whether the request is clear, and collect the details given.
+
+    Preferences among them, such as "in USD", are saved for the user's later runs.
+    """
     llm_notes: list[str] = []
     llm = get_llm(llm_notes).with_structured_output(ClarityCheck)
     check = llm.invoke(build_messages(state))
@@ -112,6 +143,16 @@ def assess_clarity(state: AgentState) -> AgentState:
     reasons = "; ".join(check.reasons)
     notes = [f"assess_clarity: {note}" for note in llm_notes]
     notes.append(f"assess_clarity: is_clear={check.is_clear} ({reasons})")
+    stated = {
+        "currency": check.request.currency,
+        # Not request.country, which is usually inferred from the place to hire in.
+        "country": check.default_country,
+        "max_days_old": check.request.max_days_old,
+    }
+    saved, problems = try_preferences(save_preferences, store, get_user_id(config), stated)
+    problems = [f"assess_clarity: {problem}" for problem in problems]
+    notes += problems
+    notes += [f"saved preference: {text}" for text in describe_preferences(saved)]
     # Recorded here because routing functions cannot change the state.
     if not check.is_clear and state["clarification_rounds"] >= MAX_CLARIFICATION_ROUNDS:
         details = request.model_dump_json(exclude_none=True)
@@ -121,9 +162,12 @@ def assess_clarity(state: AgentState) -> AgentState:
         )
     return {
         "request": request,
+        # A default country stated just now should apply to this run too.
+        "saved_preferences": state["saved_preferences"] | saved,
         "needs_clarification": not check.is_clear,
         "clarification_questions": check.questions,
         "run_notes": notes,
+        "errors": problems,
     }
 
 
@@ -144,14 +188,18 @@ def clarify(state: AgentState) -> AgentState:
 
 
 def plan_search(state: AgentState) -> AgentState:
-    """Ask the LLM for title variants and a place, and build the search plan."""
-    request = state["request"]
+    """Fill gaps in the request from the saved preferences, and let the LLM plan the search."""
+    request, used = fill_request(state["request"], state["saved_preferences"])
+    preferences_used = describe_preferences(used)
     llm_notes: list[str] = []
     llm = get_llm(llm_notes).with_structured_output(PlanDraft)
     plan, assumptions = build_plan(request, llm.invoke(plan_messages(request)))
     return {
+        "request": request,
+        "preferences_used": preferences_used,
         "search_plan": plan,
         "run_notes": [
+            *(f"used saved preference: {text}" for text in preferences_used),
             *(f"plan_search: {note}" for note in llm_notes),
             f"plan_search: {plan.model_dump_json()}",
             *assumptions,
@@ -484,11 +532,15 @@ def route_after_fetch(state: AgentState) -> Literal["broaden", "analyse"]:
     return "analyse"
 
 
-def build_graph() -> CompiledStateGraph:
+def build_graph(store: BaseStore | None = None) -> CompiledStateGraph:
     """Connect the nodes and compile with in-memory checkpoints.
 
-    Set require_plan_approval to False in a run's "configurable" to skip the plan approval,
-    and sample_name to save the brief in samples/ instead of output/.
+    The store keeps the users' preferences between runs. Without one, they are kept in memory
+    and lost when the process ends, so the command line and the API pass the one in src/store.py.
+
+    In a run's "configurable", set user_id to read and save preferences, require_plan_approval
+    to False to skip the plan approval, and sample_name to save the brief in samples/ instead
+    of output/.
     """
     graph = StateGraph(AgentState)
     for node in (
@@ -529,7 +581,10 @@ def build_graph() -> CompiledStateGraph:
     serializer = JsonPlusSerializer(
         allowed_msgpack_modules=[HiringRequest, SearchPlan, Posting]
     )
-    compiled = graph.compile(checkpointer=MemorySaver(serde=serializer))
+    compiled = graph.compile(
+        checkpointer=MemorySaver(serde=serializer),
+        store=InMemoryStore() if store is None else store,
+    )
     # Set here, so that no caller can forget the limit.
     return compiled.with_config(max_concurrency=MAX_CONCURRENCY)
 

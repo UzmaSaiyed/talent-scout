@@ -22,7 +22,9 @@ from src.access import DAILY_LIMIT_REACHED, DailyLimit, max_runs_per_day, read_s
 from src.brief import MarketBrief
 from src.graph import build_graph
 from src.llm import DailyQuotaError, google_error
+from src.memory import USER_ID_PATTERN
 from src.render import to_markdown
+from src.store import open_store
 
 LOCAL_FRONTEND = "http://localhost:5173"
 # Long enough for a detailed request, and short enough to keep the prompts small.
@@ -48,8 +50,9 @@ class Run:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-# One graph for all requests, because its checkpointer holds the paused runs.
-graph = build_graph()
+# One graph for all requests, because its checkpointer holds the paused runs. The users'
+# preferences are in a file, so unlike the runs they outlive the process.
+graph = build_graph(open_store())
 # Lives as long as the checkpointer, which is in memory too.
 runs: dict[str, Run] = {}
 daily_limit = DailyLimit()
@@ -62,6 +65,9 @@ class StartBody(BaseModel):
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_TEXT_LENGTH)
     ]
     auto_approve: bool = False
+    # Whose preferences to use and save. Not checked against any login. Without it, nothing is
+    # remembered.
+    user_id: Annotated[str, StringConstraints(pattern=f"^{USER_ID_PATTERN}$")] | None = None
 
 
 AnswerText = Annotated[str, StringConstraints(max_length=MAX_TEXT_LENGTH)]
@@ -176,6 +182,7 @@ def start_run(body: StartBody) -> RunResponse:
             "configurable": {
                 "thread_id": thread_id,
                 "require_plan_approval": not body.auto_approve,
+                "user_id": body.user_id,
             }
         }
     )

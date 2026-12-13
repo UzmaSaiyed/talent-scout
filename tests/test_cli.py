@@ -1,5 +1,8 @@
 import json
+import subprocess
+import sys
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -175,6 +178,63 @@ def test_main_rejects_an_unsafe_sample_name(mock_llm, capsys, name):
         cli.main(["Civil Engineer, Texas", "--auto-approve", "--save-sample", name])
     assert "use only letters, digits, hyphens and underscores" in capsys.readouterr().err
     clarity.invoke.assert_not_called()
+
+
+def test_main_saves_preferences_for_the_given_user(mock_llm, capsys):
+    request = CLEAR.request.model_copy(update={"currency": "USD"})
+    mock_llm(CLEAR.model_copy(update={"request": request}))
+    args = ["Civil Engineer, Texas, in USD", "--auto-approve", "--verbose", "--user", "ana"]
+    assert cli.main(args) == 0
+    assert "- saved preference: currency=USD\n" in capsys.readouterr().out
+
+
+def run_process(folder, request, user):
+    """Run the command line in a new process, and return what it printed."""
+    command = [sys.executable, "-X", "utf8", "-m", "tests.cli_process", str(folder), request]
+    result = subprocess.run(
+        [*command, "--auto-approve", "--verbose", "--user", user],
+        cwd=Path(__file__).parent.parent,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+def test_preferences_are_kept_between_processes_for_the_same_user(tmp_path):
+    first = run_process(tmp_path, "Data Analyst, Bangalore, in USD", "uzma")
+    assert "- saved preference: currency=USD\n" in first
+    assert "- Saved preferences:\n  - saved: currency=USD\n" in first
+
+    second = run_process(tmp_path, "Data Analyst, Bangalore", "uzma")
+    assert printed_request(second)["currency"] == "USD"
+    assert "- used saved preference: currency=USD\n" in second
+    assert "- Saved preferences:\n  - used: currency=USD\n" in second
+
+    other = run_process(tmp_path, "Data Analyst, Bangalore", "other")
+    assert printed_request(other)["currency"] is None
+    assert "saved preference: " not in other
+    assert "- Saved preferences: none\n" in other
+
+
+def test_main_shows_a_saved_preference_without_verbose(mock_llm, capsys):
+    request = CLEAR.request.model_copy(update={"currency": "USD"})
+    mock_llm(CLEAR.model_copy(update={"request": request}))
+    cli.main(["Civil Engineer, Texas, in USD", "--auto-approve", "--user", "ana"])
+    assert "- Saved preferences:\n  - saved: currency=USD\n" in capsys.readouterr().out
+
+
+def test_main_rejects_an_invalid_user(mock_llm, capsys):
+    clarity = mock_llm(CLEAR)
+    with pytest.raises(SystemExit):
+        cli.main(["Civil Engineer, Texas", "--user", "ana@example.com"])
+    assert "use 1 to 64 letters" in capsys.readouterr().err
+    clarity.invoke.assert_not_called()
+
+
+def test_parse_user_id_returns_a_valid_id():
+    assert cli.parse_user_id("demo-user") == "demo-user"
 
 
 def test_parse_sample_name_returns_a_valid_name():

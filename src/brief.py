@@ -169,6 +169,10 @@ class RunNotes(BaseModel):
     answers_given: list[str] = Field(default_factory=list)
     # The user's decision about the search plan, and any edits.
     plan_review: list[str] = Field(default_factory=list)
+    # Stated in this run and saved for later ones, e.g. "currency=USD". Only new or changed ones.
+    preferences_saved: list[str] = Field(default_factory=list)
+    # Saved in an earlier run and used because the request left them out, e.g. "currency=USD".
+    preferences_used: list[str] = Field(default_factory=list)
     data_source: str = ""
     time_window: str = ""
     postings_analysed: int = 0
@@ -648,10 +652,14 @@ def salary_band(salary: dict[str, Any]) -> SalaryBand:
     )
 
 
+def notes_after(state: AgentState, prefix: str) -> list[str]:
+    """Return the run notes that start with the prefix, without it."""
+    return [note.removeprefix(prefix) for note in state["run_notes"] if note.startswith(prefix)]
+
+
 def list_assumptions(state: AgentState) -> list[str]:
     """Return what the reader should know about how the request was handled."""
-    prefix = "assumption: "
-    found = [note.removeprefix(prefix) for note in state["run_notes"] if note.startswith(prefix)]
+    found = notes_after(state, "assumption: ")
     if state["fetch_attempts"] > 1:
         plan = state["search_plan"]
         # Not the plan's titles: most of them are never reached.
@@ -692,6 +700,8 @@ def make_run_notes(state: AgentState, problems: list[str]) -> RunNotes:
         questions_asked=state["questions_asked"],
         answers_given=state["answers_given"],
         plan_review=state["plan_review"],
+        preferences_saved=notes_after(state, "saved preference: "),
+        preferences_used=state["preferences_used"],
         data_source=data_source(state),
         time_window=time_window(state),
         postings_analysed=state["analysis"]["posting_count"],
@@ -716,7 +726,9 @@ def brief_messages(state: AgentState) -> list[BaseMessage]:
     outlook, values = hiring_outlook(stats), placeholder_values(state)
     names = llm_text_names(state)
     data = {
-        "request": state["request"].model_dump(exclude_none=True),
+        # Without the age limit: broadening may have raised it since, and {window} has the
+        # final one.
+        "request": state["request"].model_dump(exclude_none=True, exclude={"max_days_old"}),
         "job_titles": job_titles(state),
         "stats": stats,
         "skills": analysis,

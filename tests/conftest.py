@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain, count, repeat
 from pathlib import Path
 from unittest.mock import Mock
@@ -91,6 +92,14 @@ def fresh_llm_state(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def store_path(monkeypatch, tmp_path):
+    """Save preferences in a temporary file instead of the repo's cache folder."""
+    path = tmp_path / "store.sqlite"
+    monkeypatch.setattr("src.store.STORE_PATH", path)
+    return path
+
+
+@pytest.fixture(autouse=True)
 def fixed_date(monkeypatch):
     """Make the graph see NOW as the current time."""
     monkeypatch.setattr("src.graph.utc_now", lambda: NOW)
@@ -159,41 +168,43 @@ def skills_llm(skills=name_sql):
     return llm
 
 
-@pytest.fixture
-def mock_llm(monkeypatch):
+def install_llm(
+    monkeypatch,
+    *checks,
+    plan=DEFAULT_PLAN,
+    broader=DEFAULT_BROADER,
+    searches=(),
+    extractor=None,
+    draft=DEFAULT_DRAFT,
+    edits=(),
+):
     """Replace the LLM with one that returns the given clarity checks in order.
 
     Planning, broadening, searching and extracting have defaults; by default no search is
     made. extractor stands for both the main and the fallback model. edits are the replies to
     the user's changes to the plan, in order; an exception stands for a failing call.
     """
+    clarity = Mock()
+    clarity.invoke.side_effect = list(checks)
+    by_schema = {ClarityCheck: clarity, PlanDraft: Mock(), BroadenDraft: Mock()}
+    by_schema[MarketBrief] = Mock()
+    by_schema[PlanEdit] = Mock()
+    by_schema[PlanEdit].invoke.side_effect = list(edits)
+    by_schema[PlanDraft].invoke.side_effect = lambda _: plan
+    # An exception here stands for a failing LLM call.
+    failed = isinstance(broader, Exception)
+    by_schema[BroadenDraft].invoke.side_effect = broader if failed else lambda _: broader
+    failed = isinstance(draft, Exception)
+    by_schema[MarketBrief].invoke.side_effect = draft if failed else lambda _: draft
+    llm = tool_llm(*searches)
+    llm.with_structured_output.side_effect = by_schema.__getitem__
+    monkeypatch.setattr("src.graph.get_llm", lambda notes: llm)
+    models = (extractor or skills_llm(),) * 2
+    monkeypatch.setattr("src.graph.get_models", lambda: models)
+    return clarity
 
-    def install(
-        *checks,
-        plan=DEFAULT_PLAN,
-        broader=DEFAULT_BROADER,
-        searches=(),
-        extractor=None,
-        draft=DEFAULT_DRAFT,
-        edits=(),
-    ):
-        clarity = Mock()
-        clarity.invoke.side_effect = list(checks)
-        by_schema = {ClarityCheck: clarity, PlanDraft: Mock(), BroadenDraft: Mock()}
-        by_schema[MarketBrief] = Mock()
-        by_schema[PlanEdit] = Mock()
-        by_schema[PlanEdit].invoke.side_effect = list(edits)
-        by_schema[PlanDraft].invoke.side_effect = lambda _: plan
-        # An exception here stands for a failing LLM call.
-        failed = isinstance(broader, Exception)
-        by_schema[BroadenDraft].invoke.side_effect = broader if failed else lambda _: broader
-        failed = isinstance(draft, Exception)
-        by_schema[MarketBrief].invoke.side_effect = draft if failed else lambda _: draft
-        llm = tool_llm(*searches)
-        llm.with_structured_output.side_effect = by_schema.__getitem__
-        monkeypatch.setattr("src.graph.get_llm", lambda notes: llm)
-        models = (extractor or skills_llm(),) * 2
-        monkeypatch.setattr("src.graph.get_models", lambda: models)
-        return clarity
 
-    return install
+@pytest.fixture
+def mock_llm(monkeypatch):
+    """Return install_llm for this test only."""
+    return partial(install_llm, monkeypatch)

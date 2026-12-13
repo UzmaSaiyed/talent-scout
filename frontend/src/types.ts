@@ -20,6 +20,9 @@ export interface RunNotes {
   questions_asked: string[];
   answers_given: string[];
   plan_review: string[];
+  /** Both are missing in briefs saved before preferences were added. */
+  preferences_saved?: string[];
+  preferences_used?: string[];
   data_source: string;
   time_window: string;
   postings_analysed: number;

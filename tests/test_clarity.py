@@ -52,3 +52,15 @@ def test_merge_requests_updates_without_erasing():
     new = HiringRequest(role="Civil Engineer", remote=False)
     merged = merge_requests(known, new)
     assert merged == HiringRequest(role="Civil Engineer", location="Texas", remote=False)
+
+
+def test_prompt_covers_preferences():
+    for text in ("in USD, last 60 days", '"max_days_old": 60', "default_country: null"):
+        assert text in SYSTEM_PROMPT
+
+
+def test_unusable_default_country_does_not_fail_the_check():
+    check = ClarityCheck(
+        is_clear=True, reasons=[], request=HiringRequest(), default_country="India"
+    )
+    assert check.default_country == "India"

@@ -71,6 +71,10 @@ def to_markdown(brief: MarketBrief) -> str:
         f"{question} → {answer.strip() or '(no answer)'}"
         for question, answer in zip(notes.questions_asked, notes.answers_given)
     ]
+    preferences = [
+        *(f"saved: {text}" for text in notes.preferences_saved),
+        *(f"used: {text}" for text in notes.preferences_used),
+    ]
     lines = [
         f"# Market brief: {advice.job_title}",
         "",
@@ -99,6 +103,7 @@ def to_markdown(brief: MarketBrief) -> str:
         f"- API calls: {format_api_calls(notes)}",
         *nested_list("Questions and answers", questions),
         *nested_list("Plan review", notes.plan_review),
+        *nested_list("Saved preferences", preferences),
         *nested_list("Assumptions", notes.assumptions),
         *nested_list("Problems", notes.problems),
     ]

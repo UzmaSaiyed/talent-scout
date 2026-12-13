@@ -34,6 +34,8 @@ class HiringRequest(BaseModel):
     remote: bool | None = None
     # ISO code for salaries in the brief, e.g. "INR".
     currency: str | None = None
+    # Ignore postings older than this many days, e.g. 60.
+    max_days_old: int | None = None
 
     @field_validator("country")
     @classmethod
@@ -101,6 +103,11 @@ class AgentState(TypedDict, total=False):
     raw_request: str
     # Details taken from raw_request and the user's answers.
     request: HiringRequest
+    # The user's preferences from earlier runs, by field name, plus any stated in this one.
+    # Plain values, so checkpoints can store them.
+    saved_preferences: dict[str, Any]
+    # Those that filled a gap in the request, e.g. "currency=USD", for the brief.
+    preferences_used: list[str]
     # True if the request is too vague to search; decides the first branch.
     needs_clarification: bool
     # Questions to ask the user when clarification is needed.
