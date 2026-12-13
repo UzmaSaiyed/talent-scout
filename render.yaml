@@ -1,0 +1,30 @@
+# Render Blueprint for the API. See "Deployment" in README.md.
+services:
+  - type: web
+    name: talent-scout-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # One worker, because paused runs and the daily count are kept in its memory.
+    startCommand: uvicorn src.api:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.4"
+      - key: LLM_MODEL
+        value: gemini-3.8-flash
+      - key: LLM_FALLBACK_MODEL
+        value: gemini-3.5-flash-lite
+      - key: DEMO_MAX_RUNS_PER_DAY
+        value: "15"
+      # "sync: false" makes Render ask for the value, so that no secret is in the repo.
+      - key: ADZUNA_APP_ID
+        sync: false
+      - key: ADZUNA_APP_KEY
+        sync: false
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: DEMO_ACCESS_CODE
+        sync: false
+      - key: FRONTEND_URL
+        sync: false

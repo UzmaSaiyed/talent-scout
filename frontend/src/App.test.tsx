@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 // Real output of the agent, so the page is tested with what the API sends.
 import sample from "../../samples/clear_data_analyst_bangalore/brief.json";
 import markdown from "../../samples/clear_data_analyst_bangalore/brief.md?raw";
@@ -33,6 +33,8 @@ const PLAN = {
 };
 const DONE = { thread_id: "t1", status: "done", brief: { json, markdown } };
 
+// As if the code was entered earlier in this tab.
+beforeEach(() => sessionStorage.setItem("accessCode", "my-code"));
 afterEach(cleanup);
 
 /** Answer the calls in order. A number is an HTTP error with that status. */
@@ -64,9 +66,46 @@ async function startApp() {
 const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
 const field = (name: string) => screen.getByLabelText<HTMLInputElement>(name);
 
-test("Run needs a request", () => {
+test("Run needs a request and an access code", async () => {
+  sessionStorage.clear();
+  const user = userEvent.setup();
   render(<App />);
   expect(button("Run").disabled).toBe(true);
+  await user.type(field("Hiring request"), "Engineer");
+  expect(button("Run").disabled).toBe(true);
+  await user.type(field("Access code"), "new-code");
+  expect(button("Run").disabled).toBe(false);
+  expect(sessionStorage.getItem("accessCode")).toBe("new-code");
+});
+
+test("the access code is hidden, and kept after a reload", () => {
+  render(<App />);
+  expect(field("Access code").value).toBe("my-code");
+  expect(field("Access code").type).toBe("password");
+});
+
+test("a rejected access code can be corrected without losing the run", async () => {
+  const mock = mockReplies(PLAN, 401, DONE);
+  const user = await startApp();
+  await user.click(await screen.findByRole("button", { name: "Approve" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("Please check the access code. Please correct this.");
+  expect(field("Access code").getAttribute("aria-invalid")).toBe("true");
+  await user.clear(field("Access code"));
+  await user.type(field("Access code"), "right-code");
+  await user.click(button("Approve"));
+  await screen.findByText("Market brief: Data Analyst");
+  const headers = new Headers(mock.mock.lastCall![1].headers);
+  expect(headers.get("X-Access-Code")).toBe("right-code");
+  expect(field("Access code").getAttribute("aria-invalid")).toBe("false");
+});
+
+test("the daily limit is shown as a notice", async () => {
+  mockReplies(429);
+  await startApp();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("The demo has reached its limit for today.");
+  expect(alert.className).toBe("error notice");
 });
 
 test("a spinner shows and the form is disabled while waiting", async () => {

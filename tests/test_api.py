@@ -3,7 +3,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from google.genai.errors import ClientError
 
-from src import api
+from src import access, api
 from src.clarity import ClarityCheck
 from src.llm import DailyQuotaError
 from src.planning import PlanEdit
@@ -21,6 +21,7 @@ UNCLEAR = ClarityCheck(
     reasons=["too broad"],
     request=HiringRequest(role="Engineer"),
 )
+CODE = "test-code"
 ONE_QUESTION = UNCLEAR.model_copy(update={"questions": ["Which city?"]})
 EDITED_PLAN = PlanEdit(
     title_variants=["data analyst", "bi analyst"],
@@ -33,10 +34,17 @@ EDITED_PLAN = PlanEdit(
 
 @pytest.fixture
 def client(monkeypatch):
-    """Return a client for the API, without runs from earlier tests."""
+    """Return a client that knows the access code, without runs from earlier tests."""
     monkeypatch.setattr(api, "runs", {})
+    monkeypatch.setattr(api, "daily_limit", access.DailyLimit())
+    # A developer's own .env must not change the tests.
+    monkeypatch.setattr(access, "dotenv_values", lambda path: {})
+    monkeypatch.setenv("DEMO_ACCESS_CODE", CODE)
+    monkeypatch.delenv("DEMO_MAX_RUNS_PER_DAY", raising=False)
     # Otherwise the client raises server errors instead of returning the 500 response.
-    return TestClient(api.app, raise_server_exceptions=False)
+    return TestClient(
+        api.app, headers={"X-Access-Code": CODE}, raise_server_exceptions=False
+    )
 
 
 def start(client, request="Data Analyst, Bangalore", **options):
@@ -55,6 +63,43 @@ def test_health(client):
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_health_needs_no_code(client):
+    del client.headers["X-Access-Code"]
+    assert client.get("/health").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/runs", "/runs/any/resume"])
+@pytest.mark.parametrize("code", [None, "", "wrong"])
+def test_wrong_code_is_401(client, path, code):
+    del client.headers["X-Access-Code"]
+    headers = {} if code is None else {"X-Access-Code": code}
+    body = {"request": "Engineer", "answer": "approve"}
+    response = client.post(path, json=body, headers=headers)
+    assert response.status_code == 401
+    assert response.json() == {"detail": access.WRONG_CODE}
+    assert api.runs == {} and api.daily_limit.count == 0
+
+
+def test_runs_are_refused_without_a_configured_code(client, monkeypatch):
+    monkeypatch.delenv("DEMO_ACCESS_CODE")
+    response = client.post("/runs", json={"request": "Engineer"})
+    assert response.status_code == 503
+    assert response.json() == {"detail": access.NOT_SET_UP}
+
+
+def test_daily_limit_is_429_but_paused_runs_can_continue(client, mock_llm, monkeypatch):
+    monkeypatch.setenv("DEMO_MAX_RUNS_PER_DAY", "1")
+    mock_llm(CLEAR)
+    # An invalid request starts nothing, so it must not use up the only run.
+    assert client.post("/runs", json={"request": ""}).status_code == 422
+    paused = start(client)
+    response = client.post("/runs", json={"request": "Engineer"})
+    assert response.status_code == 429
+    assert response.json() == {"detail": access.DAILY_LIMIT_REACHED}
+    assert list(api.runs) == [paused["thread_id"]]
+    assert resume(client, paused, "approve").json()["status"] == "done"
 
 
 def test_clear_run_finishes_with_the_brief(client, mock_llm, adzuna_response):
@@ -233,9 +278,11 @@ def test_unexpected_error_is_a_generic_500(client, monkeypatch):
 )
 def test_cors(client, origin, allowed):
     headers = {"Origin": origin, "Access-Control-Request-Method": "POST"}
-    headers["Access-Control-Request-Headers"] = "content-type"
+    headers["Access-Control-Request-Headers"] = "content-type,x-access-code"
     response = client.options("/runs", headers=headers)
     assert (response.headers.get("access-control-allow-origin") == origin) is allowed
+    # The preflight fails as a whole if one of the headers is not allowed.
+    assert (response.status_code == 200) is allowed
 
 
 @pytest.mark.parametrize(
@@ -245,9 +292,10 @@ def test_cors(client, origin, allowed):
         ("", {"FRONTEND_URL": ""}, []),
         ("", {"FRONTEND_URL": "https://a.example/"}, ["https://a.example"]),
         ("https://b.example", {"FRONTEND_URL": "https://a.example"}, ["https://b.example"]),
+        (" https://a.example/ ,, https://b.example,", {}, ["https://a.example", "https://b.example"]),
     ],
 )
 def test_allowed_origins(monkeypatch, environment, dotenv, expected):
     monkeypatch.setenv("FRONTEND_URL", environment)
-    monkeypatch.setattr(api, "dotenv_values", lambda path: dotenv)
+    monkeypatch.setattr(access, "dotenv_values", lambda path: dotenv)
     assert api.allowed_origins() == ["http://localhost:5173", *expected]

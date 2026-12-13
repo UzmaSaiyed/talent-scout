@@ -5,23 +5,29 @@ Use a single worker: runs are kept in memory, so another process would not know 
 """
 
 import logging
-import os
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from dotenv import dotenv_values
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, Field, StringConstraints
 
+from src.access import (
+    DAILY_LIMIT_REACHED,
+    DailyLimit,
+    max_runs_per_day,
+    read_setting,
+    require_access_code,
+)
 from src.brief import MarketBrief
 from src.graph import build_graph
-from src.llm import ENV_PATH, DailyQuotaError, google_error
+from src.llm import DailyQuotaError, google_error
 from src.render import to_markdown
 
 LOCAL_FRONTEND = "http://localhost:5173"
@@ -52,6 +58,7 @@ class Run:
 graph = build_graph()
 # Lives as long as the checkpointer, which is in memory too.
 runs: dict[str, Run] = {}
+daily_limit = DailyLimit()
 
 
 class StartBody(BaseModel):
@@ -96,11 +103,9 @@ class RunResponse(BaseModel):
 
 def allowed_origins() -> list[str]:
     """Return the websites that may call the API from a browser."""
-    # Read without load_dotenv, so that importing this module does not change the environment.
-    url = os.getenv("FRONTEND_URL") or dotenv_values(ENV_PATH).get("FRONTEND_URL") or ""
     # Browsers send the origin without a final slash, and the two must match exactly.
-    url = url.strip().rstrip("/")
-    return [LOCAL_FRONTEND, url] if url else [LOCAL_FRONTEND]
+    urls = [url.strip().rstrip("/") for url in read_setting("FRONTEND_URL").split(",")]
+    return [LOCAL_FRONTEND, *(url for url in urls if url)]
 
 
 def friendly_error(error: Exception) -> str:
@@ -167,7 +172,10 @@ def health() -> dict[str, str]:
 
 
 def start_run(body: StartBody) -> RunResponse:
-    """Start a run on a new thread."""
+    """Start a run on a new thread, unless today's runs are used up."""
+    # Counted before the run, because a run that fails later has used the API quotas too.
+    if not daily_limit.take(datetime.now(timezone.utc).date(), max_runs_per_day()):
+        raise HTTPException(429, DAILY_LIMIT_REACHED)
     thread_id = str(uuid4())
     run = Run(
         config={
@@ -227,13 +235,15 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=allowed_origins(),
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-Access-Code"],
     )
     app.add_exception_handler(RequestValidationError, handle_invalid_body)
     app.add_exception_handler(Exception, handle_unexpected)
     app.get("/health")(health)
-    app.post("/runs")(start_run)
-    app.post("/runs/{thread_id}/resume")(resume_run)
+    # Only the endpoints that cost API calls. /health stays open for the host's checks.
+    protected = [Depends(require_access_code)]
+    app.post("/runs", dependencies=protected)(start_run)
+    app.post("/runs/{thread_id}/resume", dependencies=protected)(resume_run)
     return app
 
 
