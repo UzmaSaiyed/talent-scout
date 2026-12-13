@@ -17,9 +17,10 @@ trust it.
 
 ## Architecture
 
-A LangGraph `StateGraph` with typed state. This diagram is the output of `python -m src.graph`, which
-draws the compiled graph. Dotted arrows are conditional.
+A simplified, labelled version of the compiled graph. Yellow nodes are the two human-in-the-loop pauses.
+Run `python -m src.graph` to print the exact one.
 
+```mermaid
 flowchart TD
     A([Start]) --> intake
     intake --> assess_clarity
@@ -40,11 +41,11 @@ flowchart TD
     write_brief --> Z([End])
 
     classDef pause fill:#fff3cd,stroke:#b8860b,color:#000
-    classDef node fill:#eef2ff,stroke:#4f46e5,color:#000
+    classDef step fill:#eef2ff,stroke:#4f46e5,color:#000
     class clarify,approve_plan pause
-    class intake,assess_clarity,plan_search,fetch_postings,broaden,analyse,analyse_batch,merge_skills,compute_stats,write_brief node
+    class intake,assess_clarity,plan_search,fetch_postings,broaden,analyse,analyse_batch,merge_skills,compute_stats,write_brief step
+```
 
-	
 ### Nodes
 
 | Node | LLM | What it does |
