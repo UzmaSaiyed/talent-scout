@@ -16,7 +16,7 @@ services:
       - key: LLM_FALLBACK_MODEL
         value: gemini-3.5-flash-lite
       - key: DEMO_MAX_RUNS_PER_DAY
-        value: "15"
+        value: "5"
       # "sync: false" makes Render ask for the value, so that no secret is in the repo.
       - key: ADZUNA_APP_ID
         sync: false
