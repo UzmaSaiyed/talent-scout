@@ -20,49 +20,31 @@ trust it.
 A LangGraph `StateGraph` with typed state. This diagram is the output of `python -m src.graph`, which
 draws the compiled graph. Dotted arrows are conditional.
 
-```mermaid
----
-config:
-  flowchart:
-    curve: linear
----
-graph TD;
-	__start__([<p>__start__</p>]):::first
-	intake(intake)
-	assess_clarity(assess_clarity)
-	clarify(clarify)
-	plan_search(plan_search)
-	approve_plan(approve_plan)
-	fetch_postings(fetch_postings)
-	broaden(broaden)
-	analyse(analyse)
-	analyse_batch(analyse_batch)
-	merge_skills(merge_skills)
-	compute_stats(compute_stats)
-	write_brief(write_brief)
-	__end__([<p>__end__</p>]):::last
-	__start__ --> intake;
-	analyse -.-> analyse_batch;
-	analyse -.-> merge_skills;
-	analyse_batch --> merge_skills;
-	approve_plan -.-> fetch_postings;
-	assess_clarity -.-> clarify;
-	assess_clarity -.-> plan_search;
-	broaden --> fetch_postings;
-	clarify --> assess_clarity;
-	compute_stats --> write_brief;
-	fetch_postings -.-> analyse;
-	fetch_postings -.-> broaden;
-	intake --> assess_clarity;
-	merge_skills --> compute_stats;
-	plan_search --> approve_plan;
-	write_brief --> __end__;
-	approve_plan -.-> approve_plan;
-	classDef default fill:#f2f0ff,line-height:1.2
-	classDef first fill-opacity:0
-	classDef last fill:#bfb6fc
-```
+flowchart TD
+    A([Start]) --> intake
+    intake --> assess_clarity
+    assess_clarity -- unclear --> clarify["clarify<br/>(pause: ask user)"]
+    clarify -- answers --> assess_clarity
+    assess_clarity -- clear --> plan_search
+    plan_search --> approve_plan["approve_plan<br/>(pause: approve/edit)"]
+    approve_plan -- edited --> approve_plan
+    approve_plan -- approved --> fetch_postings
+    fetch_postings -- "too few (max 2 retries)" --> broaden
+    broaden --> fetch_postings
+    fetch_postings -- enough --> analyse
+    analyse -- "Send, one per batch" --> analyse_batch
+    analyse_batch --> merge_skills
+    analyse -- "no postings" --> merge_skills
+    merge_skills --> compute_stats
+    compute_stats --> write_brief
+    write_brief --> Z([End])
 
+    classDef pause fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef node fill:#eef2ff,stroke:#4f46e5,color:#000
+    class clarify,approve_plan pause
+    class intake,assess_clarity,plan_search,fetch_postings,broaden,analyse,analyse_batch,merge_skills,compute_stats,write_brief node
+
+	
 ### Nodes
 
 | Node | LLM | What it does |
