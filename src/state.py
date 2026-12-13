@@ -131,6 +131,9 @@ class AgentState(TypedDict, total=False):
     postings: list[Posting]
     # Search results received in all fetches, before any were removed.
     raw_posting_count: int
+    # Why each posting that is not in postings was left out, by ID. By ID, because the same
+    # posting often comes back in several searches and must be counted once.
+    dropped: dict[str, str]
     # Demand volume: the most matches Adzuna reported for any one search with the current age
     # limit (or any other, if none has it), which is usually far more than we fetch. None if
     # no search reported a count.

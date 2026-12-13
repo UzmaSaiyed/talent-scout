@@ -149,6 +149,7 @@ one, except in fields marked **appends**.
 | `plan_review` | `list[str]` | The decision and each edit's outcome, for the brief. |
 | `postings` | `list[Posting]` | Clean, unique postings found so far. |
 | `raw_posting_count` | `int` | Results received before any were removed. |
+| `dropped` | `dict[str, str]` | Why each posting that was not kept was dropped, by ID. |
 | `market_total_count` | `int \| None` | Most matches Adzuna reported for one search. |
 | `tool_calls` | `list[dict[str, Any]]` | Each search: arguments, source, counts, and whether it used the API. |
 | `fetch_attempts` | `int` | Fetches completed. Limits the broadening. |
@@ -279,7 +280,7 @@ Each folder holds the same brief as `brief.md` and `brief.json`.
 | --- | --- |
 | [clear_data_analyst_bangalore](samples/clear_data_analyst_bangalore/brief.md) | **Clear request.** No questions; 49 postings; pay rated Low because only 6 disclose it. |
 | [ambiguous_engineer_texas](samples/ambiguous_engineer_texas/brief.md) | **Ambiguous request, with the clarifying pause.** Two answers turn "Engineer, Texas" into Software Engineer in Austin. Warns that one employer has 25% of the postings. |
-| [edge_niche_role](samples/edge_niche_role/brief.md) | **Niche edge case.** Marine Biologist in Shimla: widened to all of India, still 0 postings, and the brief says so instead of inventing findings. |
+| [edge_niche_role](samples/edge_niche_role/brief.md) | **Niche edge case.** Marine Biologist in Shimla: widened to all of India, still 0 usable postings. The brief says why those found were dropped instead of inventing findings. |
 
 ## Edge cases
 
@@ -287,9 +288,9 @@ Each folder holds the same brief as `brief.md` and `brief.json`.
 | --- | --- |
 | Vague request or vague answer | Asks a sharper follow-up. After 2 rounds, continues and records the assumption. |
 | Too few postings | Widens the titles, area and period up to twice, and the brief says so. |
-| No postings at all | Says so and suggests what to try. The outlook is marked as a default, not a finding. |
+| No postings, or none usable | Says so, gives the reasons if any were dropped, and suggests what to try. The outlook is marked as a default, not a finding. |
 | More than 50 postings | Read in parallel batches of 50, at most 2 at a time. |
-| Malformed, old or irrelevant results | Dropped, and counted in the run notes. |
+| Malformed, old or irrelevant results | Dropped, and counted by reason in the brief's run notes. |
 | Duplicate postings | Removed by ID, and then by title, company and location. |
 | Salary with a zero or missing end | Left out of the median, but still counted as disclosing pay. |
 | Hourly, daily or monthly pay | Converted to a year, using the posting's wording first and then the size of the amount. |

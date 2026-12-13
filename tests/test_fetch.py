@@ -7,12 +7,15 @@ from langchain_core.messages import AIMessage, ToolMessage
 from src.fetch import (
     SearchResults,
     dedupe,
+    drop_counts,
+    drop_reasons,
     execute_call,
     filter_recent,
     filter_relevant,
     keywords,
     parse_posting,
     parse_postings,
+    raw_id,
     run_searches,
     searched_titles,
     titles_for_attempt,
@@ -365,3 +368,29 @@ def test_run_searches_sends_the_same_prompt_in_a_cached_run(monkeypatch):
     # Compared in the form that LangChain uses for the cache key.
     assert dumps(prompts[0]) == dumps(prompts[1])
     assert any(isinstance(message, ToolMessage) for message in prompts[0])
+
+
+@pytest.mark.parametrize("raw, key", [({"id": 7}, "7"), ({"title": "a"}, "{'title': 'a'}"), (None, "None")])
+def test_raw_id(raw, key):
+    assert raw_id(raw) == key
+
+
+def test_drop_reasons_name_the_filter_each_result_failed(posting):
+    broken, old, nurse, good = (posting.model_copy(update={"id": name}) for name in "bong")
+    raw_jobs = [{"id": item.id} for item in (broken, old, nurse, good)] + [None, None]
+    reasons = drop_reasons(raw_jobs, [old, nurse, good], [nurse, good], [good], 45)
+    assert reasons == {
+        "b": "malformed",
+        "None": "malformed",
+        "o": "older than 45 days",
+        "n": "irrelevant title",
+        "g": "duplicate",
+    }
+
+
+def test_drop_counts():
+    reasons = ["malformed"] * 2 + ["duplicate"] * 2 + ["irrelevant title"] * 3 + ["older than 60 days"]
+    assert drop_counts(dict(enumerate(reasons))) == [
+        "3 irrelevant titles", "2 duplicates", "2 malformed", "1 older than 60 days"
+    ]
+    assert drop_counts({}) == []

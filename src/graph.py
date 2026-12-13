@@ -23,6 +23,8 @@ from src.clarity import ClarityCheck, build_messages, merge_requests
 from src.extract import extract_batch
 from src.fetch import (
     dedupe,
+    drop_counts,
+    drop_reasons,
     filter_recent,
     filter_relevant,
     parse_postings,
@@ -121,6 +123,7 @@ def intake(state: AgentState, config: RunnableConfig, *, store: BaseStore) -> Ag
         "plan_review": [],
         "postings": [],
         "raw_posting_count": 0,
+        "dropped": {},
         "market_total_count": None,
         "tool_calls": [],
         "fetch_attempts": 0,
@@ -291,10 +294,13 @@ def largest_search(
     return max(reversed(final or counted), key=lambda call: call["total_count"], default=None)
 
 
-def add_usable(state: AgentState, raw_jobs: list[Any]) -> tuple[list[Posting], str]:
+def add_usable(
+    state: AgentState, raw_jobs: list[Any]
+) -> tuple[list[Posting], dict[str, str], str]:
     """Add the recent, relevant, unique results to the postings found so far.
 
-    Also returns a summary of what was left out.
+    Also returns why each of the others was left out, by ID and from all attempts, and a
+    summary of this attempt.
     """
     plan = state["search_plan"]
     parsed, malformed = parse_postings(raw_jobs)
@@ -306,12 +312,18 @@ def add_usable(state: AgentState, raw_jobs: list[Any]) -> tuple[list[Posting], s
     relevant = filter_relevant(recent, titles)
     # Postings from an earlier attempt are kept, because this list replaces the old one.
     postings = dedupe(state["postings"] + relevant)
+    reasons = drop_reasons(raw_jobs, parsed, recent, relevant, plan.max_days_old)
+    # A posting dropped earlier may be usable now, because broadening loosens the filters.
+    kept = {posting.id for posting in postings}
+    dropped = {
+        key: reason for key, reason in (state["dropped"] | reasons).items() if key not in kept
+    }
     summary = (
         f"{len(raw_jobs)} results, {malformed} malformed, "
         f"{len(parsed) - len(recent)} too old (over {plan.max_days_old} days), "
         f"{len(recent) - len(relevant)} irrelevant, {len(postings)} unique postings in total"
     )
-    return postings, summary
+    return postings, dropped, summary
 
 
 def fetch_postings(state: AgentState) -> AgentState:
@@ -332,7 +344,7 @@ def fetch_postings(state: AgentState) -> AgentState:
         plan.model_copy(update={"title_variants": titles}),
         lambda raw_jobs: len(add_usable(state, raw_jobs)[0]),
     )
-    postings, summary = add_usable(state, results.raw_jobs)
+    postings, dropped, summary = add_usable(state, results.raw_jobs)
 
     tool_calls = state["tool_calls"] + [{"attempt": attempts} | call for call in results.calls]
     # The maximum, not the sum, because the same posting can match several searches.
@@ -344,12 +356,14 @@ def fetch_postings(state: AgentState) -> AgentState:
         *llm_notes,
         *results.notes,
         f"attempt {attempts}: {summary}",
+        f"dropped so far: {', '.join(drop_counts(dropped)) or 'none'}",
         f"API calls: {results.api_calls} in attempt {attempts}, {run_api_calls} in this run "
         "(retries not counted)",
     ]
     return {
         "postings": postings,
         "raw_posting_count": state["raw_posting_count"] + len(results.raw_jobs),
+        "dropped": dropped,
         "market_total_count": largest["total_count"] if largest else None,
         "tool_calls": tool_calls,
         "fetch_attempts": attempts,

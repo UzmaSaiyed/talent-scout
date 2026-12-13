@@ -1,6 +1,7 @@
 """Let the LLM run the searches, then turn the results into clean postings."""
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -32,6 +33,11 @@ You collect job postings with the search_jobs tool. Follow the search plan:
   go on to the next title.
 - Do not stop by yourself. Many results are old or irrelevant, so they do not all count.
 """
+
+# Why a posting was left out. The age limit has no constant, because it differs between plans.
+MALFORMED = "malformed"
+IRRELEVANT = "irrelevant title"
+DUPLICATE = "duplicate"
 
 # Words that say nothing about the kind of job. Without this list, "Senior Data Analyst"
 # would match "Senior Nurse".
@@ -235,6 +241,43 @@ def dedupe(postings: list[Posting]) -> list[Posting]:
             seen.add(key)
         unique.append(posting)
     return unique
+
+
+def raw_id(raw: Any) -> str:
+    """Return the ID of a raw result, or its whole content if it has none."""
+    found = raw.get("id") if isinstance(raw, dict) else None
+    # The content still tells whether two searches returned the same malformed result.
+    return repr(raw) if found is None else str(found)
+
+
+def drop_reasons(
+    raw_jobs: list[Any],
+    parsed: list[Posting],
+    recent: list[Posting],
+    relevant: list[Posting],
+    max_days_old: int,
+) -> dict[str, str]:
+    """Return by ID why each result would be left out, given what passed each filter.
+
+    Results that are kept are included, as duplicates, so the caller must remove them.
+    """
+    # Each stage replaces the reason of the one before, because the result got past that one.
+    return (
+        {raw_id(raw): MALFORMED for raw in raw_jobs}
+        | {posting.id: f"older than {max_days_old} days" for posting in parsed}
+        | {posting.id: IRRELEVANT for posting in recent}
+        | {posting.id: DUPLICATE for posting in relevant}
+    )
+
+
+def drop_counts(dropped: dict[str, str]) -> list[str]:
+    """Count the dropped postings by reason, most common first, e.g. "2 irrelevant titles"."""
+    # By name among equal counts, so that the order does not depend on the search results.
+    counts = sorted(Counter(dropped.values()).items(), key=lambda item: (-item[1], item[0]))
+    return [
+        f"{count} {reason}{'s' if count > 1 and reason in (IRRELEVANT, DUPLICATE) else ''}"
+        for reason, count in counts
+    ]
 
 
 def searched_titles(tool_calls: list[dict[str, Any]]) -> list[str]:

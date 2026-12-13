@@ -1,5 +1,5 @@
 {
-  "summary": "No postings found for Marine Biologist in Shimla, even after widening to the whole country (IN) over 60 days.",
+  "summary": "No usable postings found for Marine Biologist in Shimla, even after widening to the whole country (IN) over 60 days. Adzuna returned 2 postings; both were dropped (2 irrelevant titles).",
   "insights": [
     {
       "text": "Adzuna lists 2 postings in the last 60 days; this brief analyses 0 of them.",
@@ -8,7 +8,7 @@
       "evidence": "demand"
     },
     {
-      "text": "Out of 0 postings, 0 postings disclose a usable salary. Salary confidence is Low: 0 usable salaries, fewer than the 10 needed for Medium; too few for a median.",
+      "text": "Only 0 postings disclose a usable salary, and no median is available. Salary confidence is Low: 0 usable salaries, fewer than the 10 needed for Medium; too few for a median.",
       "confidence": "Low",
       "n_postings": 0,
       "evidence": "salary"
@@ -31,7 +31,7 @@
   },
   "run_notes": {
     "questions_asked": [
-      "Shimla is a landlocked mountain city in India where marine biology jobs are not typically available. Did you mean a different location or a different role?"
+      "Shimla is a landlocked mountain city; would you like to search in a coastal location or keep Shimla?"
     ],
     "answers_given": [
       "Yes, marine biologist in Shimla. Search anyway."
@@ -39,11 +39,16 @@
     "plan_review": [
       "auto-approved: plan approval is switched off"
     ],
+    "preferences_saved": [],
+    "preferences_used": [],
     "data_source": "Adzuna job postings, the whole country (IN)",
     "time_window": "last 60 days",
     "postings_analysed": 0,
-    "api_calls": 3,
-    "served_from_cache": false,
+    "postings_dropped": [
+      "2 irrelevant titles"
+    ],
+    "api_calls": 0,
+    "served_from_cache": true,
     "assumptions": [
       "too few postings at first, so the search was widened to the whole country and the last 60 days; titles searched: marine biologist, aquatic biologist, marine scientist, fisheries biologist, oceanographer (this wider plan was not sent for approval)",
       "salaries are annualised: hourly, daily and monthly pay is converted to a yearly amount",

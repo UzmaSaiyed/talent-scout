@@ -232,13 +232,62 @@ def test_usable_postings_decide_whether_to_search_another_title(mock_llm):
 
 
 def test_add_usable_keeps_earlier_postings(adzuna_response):
-    state = {"postings": [POSTING], "search_plan": PLAN, "request": HiringRequest()}
-    postings, summary = add_usable(state, [*make_recent(adzuna_response["results"][:2]), None])
+    state = {
+        "postings": [POSTING], "search_plan": PLAN, "request": HiringRequest(), "dropped": {}
+    }
+    postings, dropped, summary = add_usable(state, [*make_recent(adzuna_response["results"][:2]), None])
     assert len(postings) == 3 and postings[0] == POSTING
     assert summary == (
         "3 results, 1 malformed, 0 too old (over 30 days), 0 irrelevant, "
         "3 unique postings in total"
     )
+    assert dropped == {"None": "malformed"}
+
+
+def test_add_usable_counts_each_posting_once_and_by_its_last_outcome(adzuna_response):
+    old, nurse, good = make_recent(adzuna_response["results"][:3])
+    old["created"] = (NOW - timedelta(days=45)).isoformat()
+    nurse["title"] = "Senior Nurse"
+    copy = good | {"id": "copy"}
+    state = {"postings": [], "search_plan": PLAN, "request": HiringRequest(), "dropped": {}}
+    # The nurse comes back in a second search.
+    postings, dropped, _ = add_usable(state, [old, nurse, good, copy, nurse])
+    assert [posting.id for posting in postings] == [str(good["id"])]
+    assert dropped == {
+        str(old["id"]): "older than 30 days",
+        str(nurse["id"]): "irrelevant title",
+        "copy": "duplicate",
+    }
+    # With a longer period the old posting is usable, and the other reasons are kept.
+    wider = PLAN.model_copy(update={"max_days_old": 60})
+    state |= {"postings": postings, "dropped": dropped, "search_plan": wider}
+    postings, later, _ = add_usable(state, [old])
+    assert len(postings) == 2
+    assert later == {key: dropped[key] for key in (str(nurse["id"]), "copy")}
+
+
+def test_brief_says_why_every_posting_was_dropped(mock_llm, adzuna_response):
+    old, nurse = make_recent(adzuna_response["results"][:2])
+    old["created"] = (NOW - timedelta(days=90)).isoformat()
+    nurse["title"] = "Senior Nurse"
+    wider_args = FIXTURE_ARGS | {"where": "", "max_days_old": 60}
+    cache_jobs(wider_args, [old, nurse])
+    # The first two attempts end without a search.
+    mock_llm(CLEAR, CLEAR, searches=[*STOPPED, *STOPPED, search_reply(wider_args)])
+    graph = build_graph()
+    state = graph.invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    reasons = ["1 irrelevant title", "1 older than 60 days"]
+    assert state["brief"]["summary"] == (
+        "No usable postings found for Data Analyst in Bangalore, even after widening to the "
+        "whole country (IN) over 60 days. Adzuna returned 2 postings; both were dropped "
+        f"({', '.join(reasons)})."
+    )
+    assert state["brief"]["run_notes"]["postings_dropped"] == reasons
+    assert f"fetch_postings: dropped so far: {', '.join(reasons)}" in state["run_notes"]
+    # A second request on the same thread must not inherit them.
+    state = graph.invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+    assert state["dropped"] == {}
+    assert state["brief"]["summary"].startswith("No postings found for")
 
 
 @pytest.mark.parametrize("counts, expected", [([], None), ([None], None), ([None, 0], 0)])

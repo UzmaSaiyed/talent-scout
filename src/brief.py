@@ -12,7 +12,7 @@ from typing import Any, Literal
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.fetch import clean, searched_titles
+from src.fetch import clean, drop_counts, searched_titles
 from src.state import AgentState
 from src.stats import (
     MEDIUM_MIN_N,
@@ -176,6 +176,8 @@ class RunNotes(BaseModel):
     data_source: str = ""
     time_window: str = ""
     postings_analysed: int = 0
+    # Counts by reason, e.g. "2 irrelevant titles".
+    postings_dropped: list[str] = Field(default_factory=list)
     api_calls: int = 0
     # Tells saved results apart from a run in which every search failed.
     served_from_cache: bool = False
@@ -481,15 +483,27 @@ def top_skill_text(analysis: dict[str, Any]) -> str:
     return f"{top['label']} is {rank} ({skill_share_text(top, analysis)})."
 
 
+def all_dropped_text(dropped: dict[str, str]) -> str:
+    """Say that every posting found was dropped, and why."""
+    count = len(dropped)
+    unit = "posting" if count == 1 else "postings"
+    which = {1: "it was", 2: "both were"}.get(count, "all were")
+    reasons = ", ".join(drop_counts(dropped))
+    return f"Adzuna returned {count:,} {unit}; {which} dropped ({reasons})."
+
+
 def no_postings_text(state: AgentState) -> str:
-    """Write the summary of a run that found nothing: what was searched, and how widely."""
+    """Write the summary of a run without usable postings: what was searched, and how widely."""
     plan, location = state["search_plan"], state["request"].location
     area, days = describe_area(plan.where, plan.country), plan.max_days_old
-    start = f"No postings found for {job_titles(state)[0]} in"
+    dropped = state["dropped"]
+    # Otherwise the summary would contradict Adzuna's match count, which the brief also gives.
+    found, why = ("usable postings", f" {all_dropped_text(dropped)}") if dropped else ("postings", "")
+    start = f"No {found} found for {job_titles(state)[0]} in"
     # Without a requested place, or with a single fetch, the area was never widened.
     if not location or state["fetch_attempts"] <= 1:
-        return f"{start} {location or area} over {days} days."
-    return f"{start} {location}, even after widening to {area} over {days} days."
+        return f"{start} {location or area} over {days} days.{why}"
+    return f"{start} {location}, even after widening to {area} over {days} days.{why}"
 
 
 def fixed_texts(state: AgentState) -> dict[str, str]:
@@ -705,6 +719,7 @@ def make_run_notes(state: AgentState, problems: list[str]) -> RunNotes:
         data_source=data_source(state),
         time_window=time_window(state),
         postings_analysed=state["analysis"]["posting_count"],
+        postings_dropped=drop_counts(state["dropped"]),
         api_calls=api_calls,
         # A failed search has no source.
         served_from_cache=api_calls == 0 and any(call["source"] for call in calls),

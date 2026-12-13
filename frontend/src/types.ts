@@ -26,6 +26,8 @@ export interface RunNotes {
   data_source: string;
   time_window: string;
   postings_analysed: number;
+  /** Counts by reason. Missing in briefs saved before it was added. */
+  postings_dropped?: string[];
   api_calls: number;
   served_from_cache: boolean;
   assumptions: string[];

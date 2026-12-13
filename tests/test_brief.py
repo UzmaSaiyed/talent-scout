@@ -9,6 +9,7 @@ from src.brief import (
     REQUIRED,
     MarketBrief,
     Outlook,
+    all_dropped_text,
     brief_messages,
     build_brief,
     choose_texts,
@@ -141,6 +142,7 @@ def make_state(stats=None, skills=("sql", "aws s3", "excel"), **changes):
         "preferences_used": ["currency=USD"],
         "tool_calls": [tool_call("API"), tool_call(None, 0, True)],
         "fetch_attempts": 1,
+        "dropped": {"8": "irrelevant title", "9": "irrelevant title"},
         "run_notes": [
             "intake: request received",
             "saved preference: max_days_old=45",
@@ -156,7 +158,7 @@ def no_data_state():
     stats = make_stats(None, 0, 0, 0, None, None, n_with_salary=0, confidence="Low")
     stats["demand"]["search"] = None
     stats["top_employers"] = []
-    return make_state(stats, skills=())
+    return make_state(stats, skills=(), dropped={})
 
 
 def draft_with(**texts):
@@ -201,6 +203,7 @@ def test_python_overwrites_everything_but_the_text():
         "data_source": "Adzuna job postings, the whole country (IN)",
         "time_window": "last 30 days (postings dated 2026-11-13 to 2026-12-12)",
         "postings_analysed": 40,
+        "postings_dropped": ["2 irrelevant titles"],
         "api_calls": 2,
         "served_from_cache": False,
         "assumptions": ["country unknown; searching 'in'", *DEFAULT_ASSUMPTIONS],
@@ -467,8 +470,32 @@ def test_no_postings_text(location, where, text):
         request=HiringRequest(role="Marine Biologist", location=location),
         search_plan=WIDER_PLAN.model_copy(update={"where": where}),
         fetch_attempts=3,
+        dropped={},
     )
     assert no_postings_text(state) == f"No postings found for Marine Biologist {text}"
+    state["dropped"] = {"1": "irrelevant title"}
+    assert no_postings_text(state) == (
+        f"No usable postings found for Marine Biologist {text} "
+        "Adzuna returned 1 posting; it was dropped (1 irrelevant title)."
+    )
+
+
+@pytest.mark.parametrize(
+    "reasons, text",
+    [
+        (["malformed"], "1 posting; it was dropped (1 malformed)."),
+        (
+            ["older than 60 days", "irrelevant title"],
+            "2 postings; both were dropped (1 irrelevant title, 1 older than 60 days).",
+        ),
+        (
+            ["irrelevant title", "older than 60 days", "older than 60 days"],
+            "3 postings; all were dropped (2 older than 60 days, 1 irrelevant title).",
+        ),
+    ],
+)
+def test_all_dropped_text(reasons, text):
+    assert all_dropped_text(dict(enumerate(reasons))) == f"Adzuna returned {text}"
 
 
 def test_hiring_outlook_without_recent_postings():

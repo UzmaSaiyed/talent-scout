@@ -100,6 +100,7 @@ def to_markdown(brief: MarketBrief) -> str:
         f"- Data source: {notes.data_source}",
         f"- Time window: {notes.time_window}",
         f"- Postings analysed: {notes.postings_analysed:,}",
+        f"- Postings dropped: {', '.join(notes.postings_dropped) or 'none'}",
         f"- API calls: {format_api_calls(notes)}",
         *nested_list("Questions and answers", questions),
         *nested_list("Plan review", notes.plan_review),

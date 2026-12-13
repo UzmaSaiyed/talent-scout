@@ -74,6 +74,7 @@ def test_markdown_shows_every_part():
         data_source="Adzuna job postings, Austin",
         time_window="last 30 days",
         postings_analysed=44,
+        postings_dropped=["2 irrelevant titles", "1 duplicate"],
         api_calls=2,
         preferences_saved=["max_days_old=45"],
         preferences_used=["currency=USD"],
@@ -89,6 +90,7 @@ def test_markdown_shows_every_part():
         "- Data source: Adzuna job postings, Austin",
         "- Time window: last 30 days",
         "- Postings analysed: 44",
+        "- Postings dropped: 2 irrelevant titles, 1 duplicate",
         "- API calls: 2",
         "  - Which city? → Austin",
         "  - Level? → (no answer)",
@@ -105,6 +107,7 @@ def test_markdown_shows_every_part():
 
 def test_markdown_without_postings_says_what_to_try():
     lines = to_markdown(DEFAULT_DRAFT).splitlines()
+    assert "- Postings dropped: none" in lines
     start = lines.index("## Recommendations")
     assert lines[start + 2 : start + 5] == [
         "- Job title: Wizard",
