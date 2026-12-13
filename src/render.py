@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = ROOT / "output"
 SAMPLES_DIR = ROOT / "samples"
 MAX_SLUG_LENGTH = 60
+NO_MARKET_DATA = "No market data. Consider nearby markets, remote roles, or a related title"
 
 
 def slugify(request: HiringRequest) -> str:
@@ -38,6 +39,21 @@ def format_band(band: SalaryBand) -> str:
     return f"{band.currency} {band.min:,} – {band.max:,} per {band.period}"
 
 
+def format_advice(brief: MarketBrief) -> list[str]:
+    """List the recommended pay and skills, or say what to try if nothing was found."""
+    if brief.run_notes.postings_analysed == 0:
+        return [f"- {NO_MARKET_DATA}"]
+    advice = brief.recommendations
+    # The band comes from the same salaries as this insight, so it has the same confidence.
+    band_tag = next(
+        (f" **[{item.confidence}]**" for item in brief.insights if item.evidence == "salary"), ""
+    )
+    return [
+        f"- Salary band: {format_band(advice.salary_band)}{band_tag}",
+        f"- Top skills: {', '.join(advice.top_skills) or 'not enough data'}",
+    ]
+
+
 def nested_list(heading: str, items: list[str]) -> list[str]:
     """Return a heading with its items below it, or "none"."""
     return [f"- {heading}:" + ("" if items else " none"), *(f"  - {item}" for item in items)]
@@ -51,10 +67,6 @@ def format_api_calls(notes: RunNotes) -> str:
 def to_markdown(brief: MarketBrief) -> str:
     """Write the brief as Markdown."""
     advice, outlook, notes = brief.recommendations, brief.hiring_outlook, brief.run_notes
-    # The band comes from the same salaries as this insight, so it has the same confidence.
-    band_tag = next(
-        (f" **[{item.confidence}]**" for item in brief.insights if item.evidence == "salary"), ""
-    )
     questions = [
         f"{question} → {answer.strip() or '(no answer)'}"
         for question, answer in zip(notes.questions_asked, notes.answers_given)
@@ -64,7 +76,7 @@ def to_markdown(brief: MarketBrief) -> str:
         "",
         brief.summary,
         "",
-        f"## Hiring outlook: {outlook.label}",
+        f"## Hiring outlook: {outlook.label} **[{outlook.confidence}]**",
         "",
         outlook.reason,
         "",
@@ -77,8 +89,7 @@ def to_markdown(brief: MarketBrief) -> str:
         "## Recommendations",
         "",
         f"- Job title: {advice.job_title}",
-        f"- Salary band: {format_band(advice.salary_band)}{band_tag}",
-        f"- Top skills: {', '.join(advice.top_skills) or 'not enough data'}",
+        *format_advice(brief),
         "",
         "## Run notes",
         "",

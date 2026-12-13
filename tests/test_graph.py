@@ -27,7 +27,7 @@ from src.graph import (
     send_batches,
     utc_now,
 )
-from src.planning import PlanDraft, PlanEdit
+from src.planning import BroadenDraft, PlanDraft, PlanEdit
 from src.state import HiringRequest, Posting, SearchPlan
 from tests.conftest import (
     FIXTURE_ARGS,
@@ -238,8 +238,60 @@ def test_add_usable_keeps_earlier_postings(adzuna_response):
 
 @pytest.mark.parametrize("counts, expected", [([], None), ([None], None), ([None, 0], 0)])
 def test_largest_search_ignores_unknown_counts(counts, expected):
-    largest = largest_search([{"total_count": count} for count in counts])
+    largest = largest_search([{"total_count": count, "args": {}} for count in counts], 30)
     assert (largest and largest["total_count"]) == expected
+
+
+@pytest.mark.parametrize(
+    "calls, expected",
+    [
+        ([(500, 30), (90, 60), (80, 60)], 1),  # the final window wins over a larger count
+        ([(0, 30), (0, 60), (0, 60)], 2),  # of equal counts, the latest search
+        ([(5, 30), (None, 60)], 0),  # no count for the final window
+    ],
+)
+def test_largest_search_prefers_the_final_window(calls, expected):
+    calls = [{"total_count": count, "args": {"max_days_old": days}} for count, days in calls]
+    assert largest_search(calls, 60) is calls[expected]
+
+
+def test_each_broader_attempt_searches_a_new_title(mock_llm):
+    def args(what, where, days):
+        return {"what": what, "where": where, "country": "in", "max_days_old": days}
+
+    attempts = [
+        [args("data analyst", "Bangalore", 30), args("bi analyst", "Bangalore", 30)],
+        [args("data analyst", "Karnataka", 60), args("mis analyst", "Karnataka", 60)],
+        [args("data analyst", "", 60), args("insights analyst", "", 60)],
+    ]
+    for search in [search for attempt in attempts for search in attempt]:
+        cache_jobs(search, [])
+    mock_llm(
+        CLEAR,
+        broader=BroadenDraft(extra_titles=["mis analyst", "insights analyst"], where="Karnataka"),
+        searches=[search_reply(*attempt) for attempt in attempts],
+    )
+    state = build_graph().invoke({"raw_request": "Data Analyst, Bangalore"}, CONFIG)
+
+    assert [call["args"] for call in state["tool_calls"]] == sum(attempts, [])
+    assert [note for note in state["run_notes"] if "new titles" in note] == [
+        "fetch_postings: attempt 2: repeating 'data analyst' in the wider search; "
+        "new titles: mis analyst",
+        "fetch_postings: attempt 3: repeating 'data analyst' in the wider search; "
+        "new titles: insights analyst",
+    ]
+    brief = state["brief"]
+    assert brief["summary"] == (
+        "No postings found for Data Analyst in Bangalore, even after widening to "
+        "the whole country (IN) over 60 days."
+    )
+    assert brief["hiring_outlook"]["confidence"] == "Low"
+    # The first attempt's 30 days must not show up anywhere.
+    assert brief["insights"][0]["text"] == (
+        "Adzuna lists 0 postings in the last 60 days; this brief analyses 0 of them."
+    )
+    assert brief["run_notes"]["time_window"] == "last 60 days"
+    assert "30 days" not in json.dumps(brief)
 
 
 def test_stats_are_computed_from_the_postings(mock_llm, adzuna_response):

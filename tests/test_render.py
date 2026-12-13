@@ -2,6 +2,7 @@ import pytest
 
 from src.brief import Insight, MarketBrief, RunNotes, SalaryBand
 from src.render import (
+    format_advice,
     format_api_calls,
     format_band,
     format_tag,
@@ -79,7 +80,7 @@ def test_markdown_shows_every_part():
     text = to_markdown(DEFAULT_DRAFT.model_copy(update={"run_notes": notes}))
     for line in (
         "# Market brief: Wizard",
-        "## Hiring outlook: Hard to fill",
+        "## Hiring outlook: Hard to fill **[High]**",
         "- **[High · n=999 · salary]** LLM: {salary_median} from {salary_base}.",
         "- Salary band: XXX 1 – 2 per hour **[High]**",
         "- Top skills: cobol",
@@ -95,6 +96,28 @@ def test_markdown_shows_every_part():
         "- Problems: none",
     ):
         assert line in text.splitlines()
+
+
+def test_markdown_without_postings_says_what_to_try():
+    lines = to_markdown(DEFAULT_DRAFT).splitlines()
+    start = lines.index("## Recommendations")
+    assert lines[start + 2 : start + 5] == [
+        "- Job title: Wizard",
+        "- No market data. Consider nearby markets, remote roles, or a related title",
+        "",
+    ]
+    assert "not enough data" not in "\n".join(lines)
+
+
+def test_advice_with_postings_but_without_pay_or_skills():
+    brief = DEFAULT_DRAFT.model_copy(deep=True)
+    brief.run_notes.postings_analysed = 5
+    brief.recommendations.salary_band = SalaryBand()
+    brief.recommendations.top_skills = []
+    assert format_advice(brief) == [
+        "- Salary band: not enough data **[High]**",
+        "- Top skills: not enough data",
+    ]
 
 
 def test_save_brief_writes_both_files_and_replaces_old_ones(output_dir, samples_dir):

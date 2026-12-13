@@ -12,9 +12,10 @@ from typing import Any, Literal
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.fetch import clean
+from src.fetch import clean, searched_titles
 from src.state import AgentState
 from src.stats import (
+    MEDIUM_MIN_N,
     NO_DOMINANT_EMPLOYER,
     Period,
     confidence,
@@ -157,6 +158,7 @@ class HiringOutlook(BaseModel):
     """How hard hiring is likely to be."""
 
     label: OutlookLabel
+    confidence: Confidence
     reason: str = Field(description="One sentence, with placeholders for numbers")
 
 
@@ -194,6 +196,7 @@ class Outlook:
 
     label: OutlookLabel
     signals: list[str]
+    confidence: Confidence
     enough_data: bool = True
 
 
@@ -264,13 +267,19 @@ def hiring_outlook(stats: dict[str, Any]) -> Outlook:
 
     0-1 points: Favourable. 2-3: Competitive. 4: Hard to fill.
 
-    Without a market count or postings the label is Competitive, as a neutral default. The
-    rule sees demand only: Adzuna has no data on how many candidates there are.
+    Without a market count, or with fewer than 10 postings, the label is Competitive, as a
+    neutral default with Low confidence. The rule sees demand only: Adzuna has no data on how
+    many candidates there are.
     """
-    total = stats["demand"]["market_total_count"]
-    if total is None or stats["demand"]["sample_size"] == 0:
+    total, sample = stats["demand"]["market_total_count"], stats["demand"]["sample_size"]
+    if sample < MEDIUM_MIN_N:
+        signal = (
+            "not enough postings to judge the market; this label is a default, not a finding"
+        )
+        return Outlook("Competitive", [signal], "Low", enough_data=False)
+    if total is None:
         signal = "there is not enough data to judge, so this is a neutral default"
-        return Outlook("Competitive", [signal], enough_data=False)
+        return Outlook("Competitive", [signal], "Low", enough_data=False)
 
     demand = (total >= MEDIUM_DEMAND) + (total >= HIGH_DEMAND)
     size = ("few", "a moderate number of", "many")[demand]
@@ -290,10 +299,13 @@ def hiring_outlook(stats: dict[str, Any]) -> Outlook:
     verdict = "shows a going rate" if clear else "is unclear"
     signals.append(f"advertised pay {verdict}: {pay_evidence(stats)}")
 
+    # Never High, because the rule rests on Adzuna's match count; see insight_ratings().
+    rating = confidence(sample, False)
     points = demand + busy + (not clear)
     if points <= MAX_POINTS_FAVOURABLE:
-        return Outlook("Favourable", signals)
-    return Outlook("Competitive" if points <= MAX_POINTS_COMPETITIVE else "Hard to fill", signals)
+        return Outlook("Favourable", signals, rating)
+    label = "Competitive" if points <= MAX_POINTS_COMPETITIVE else "Hard to fill"
+    return Outlook(label, signals, rating)
 
 
 def top_employer(stats: dict[str, Any]) -> dict[str, Any] | None:
@@ -426,7 +438,15 @@ def demand_text(state: AgentState) -> str:
     """Compare Adzuna's match count with the number of postings analysed."""
     demand = state["stats"]["demand"]
     total, sample, search = demand["market_total_count"], demand["sample_size"], demand["search"]
-    window = f"in the last {search['max_days_old']} days"
+    days = state["search_plan"].max_days_old
+    if search["max_days_old"] != days:
+        # Only if no search with the final age limit gave a count. This one covers another
+        # period, so the final limit may describe the sample but not the count.
+        return (
+            f"Adzuna lists {total:,} postings for {describe_search(search)}; "
+            f"this brief analyses {sample:,} postings from the last {days} days."
+        )
+    window = f"in the last {days} days"
     searches = sum(call["result_count"] > 0 for call in state["tool_calls"])
     if searches <= 1:
         return f"Adzuna lists {total:,} postings {window}; this brief analyses {sample:,} of them."
@@ -457,9 +477,22 @@ def top_skill_text(analysis: dict[str, Any]) -> str:
     return f"{top['label']} is {rank} ({skill_share_text(top, analysis)})."
 
 
+def no_postings_text(state: AgentState) -> str:
+    """Write the summary of a run that found nothing: what was searched, and how widely."""
+    plan, location = state["search_plan"], state["request"].location
+    area, days = describe_area(plan.where, plan.country), plan.max_days_old
+    start = f"No postings found for {job_titles(state)[0]} in"
+    # Without a requested place, or with a single fetch, the area was never widened.
+    if not location or state["fetch_attempts"] <= 1:
+        return f"{start} {location or area} over {days} days."
+    return f"{start} {location}, even after widening to {area} over {days} days."
+
+
 def fixed_texts(state: AgentState) -> dict[str, str]:
     """Return the texts that Python writes alone, because their wording is set."""
     stats, texts = state["stats"], {}
+    if stats["demand"]["sample_size"] == 0:
+        texts["summary"] = no_postings_text(state)
     if stats["demand"]["market_total_count"] is not None:
         texts["demand"] = demand_text(state)
     if stats["top_employers"] and not dominant_employer(stats):
@@ -621,11 +654,12 @@ def list_assumptions(state: AgentState) -> list[str]:
     found = [note.removeprefix(prefix) for note in state["run_notes"] if note.startswith(prefix)]
     if state["fetch_attempts"] > 1:
         plan = state["search_plan"]
+        # Not the plan's titles: most of them are never reached.
+        titles = ", ".join(searched_titles(state["tool_calls"])) or "none (every search failed)"
         found.append(
             "too few postings at first, so the search was widened to "
-            f"{plan.where or 'the whole country'}, the last {plan.max_days_old} days and "
-            f"these titles: {', '.join(plan.title_variants)} "
-            "(this wider plan was not sent for approval)"
+            f"{plan.where or 'the whole country'} and the last {plan.max_days_old} days; "
+            f"titles searched: {titles} (this wider plan was not sent for approval)"
         )
     wanted, given = state["request"].currency, state["stats"]["salary"]["currency"]
     if wanted and given and clean(wanted) != clean(given):
@@ -730,7 +764,9 @@ def build_brief(
             salary_band=salary_band(salary),
             top_skills=skills,
         ),
-        hiring_outlook=HiringOutlook(label=outlook.label, reason=texts["reason"]),
+        hiring_outlook=HiringOutlook(
+            label=outlook.label, confidence=outlook.confidence, reason=texts["reason"]
+        ),
         run_notes=make_run_notes(state, problems),
     )
     return brief, problems

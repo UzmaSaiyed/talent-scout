@@ -1,8 +1,9 @@
 import { expect, test, vi } from "vitest";
 import { downloadFile, splitMarkdown } from "./brief";
 
-test("splitMarkdown cuts out the insights", () => {
-  const markdown = "# Title\n\nText\n\n## Insights\n\n- one\n\n## Run notes\n\n- two\n";
+test("splitMarkdown cuts out the outlook and the insights", () => {
+  const markdown =
+    "# Title\n\nText\n\n## Hiring outlook: Competitive **[Low]**\n\nWhy\n\n## Insights\n\n- one\n\n## Run notes\n\n- two\n";
   expect(splitMarkdown(markdown)).toEqual({
     before: "# Title\n\nText\n\n",
     after: "## Run notes\n\n- two\n",

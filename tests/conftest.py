@@ -46,6 +46,7 @@ DEFAULT_DRAFT = MarketBrief(
     ),
     hiring_outlook=HiringOutlook(
         label="Hard to fill",
+        confidence="High",
         reason="Rivals: {market_total}, {recent_postings} in {recent_window}, {pay_evidence}.",
     ),
 )

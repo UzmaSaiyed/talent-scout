@@ -1,11 +1,14 @@
 /**
- * Split the brief's Markdown around its "Insights" section, which the page shows with
- * coloured badges instead. Without that section, everything is in `before`.
+ * Split the brief's Markdown around its "Hiring outlook" and "Insights" sections, which follow
+ * each other. The page shows them with coloured badges instead. Without insights, everything is
+ * in `before`.
  */
 export function splitMarkdown(markdown: string): { before: string; after: string } {
-  const start = markdown.search(/^## Insights[ \t]*$/m);
-  if (start === -1) return { before: markdown, after: "" };
-  const section = markdown.slice(start);
+  const insights = markdown.search(/^## Insights[ \t]*$/m);
+  if (insights === -1) return { before: markdown, after: "" };
+  const outlook = markdown.search(/^## Hiring outlook\b/m);
+  const start = outlook === -1 ? insights : Math.min(outlook, insights);
+  const section = markdown.slice(insights);
   const next = section.indexOf("\n## ");
   return {
     before: markdown.slice(0, start),

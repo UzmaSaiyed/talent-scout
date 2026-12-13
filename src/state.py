@@ -124,8 +124,9 @@ class AgentState(TypedDict, total=False):
     postings: list[Posting]
     # Search results received in all fetches, before any were removed.
     raw_posting_count: int
-    # Demand volume: the most matches Adzuna reported for any one search, which is usually
-    # far more than we fetch. None if no search reported a count.
+    # Demand volume: the most matches Adzuna reported for any one search with the current age
+    # limit (or any other, if none has it), which is usually far more than we fetch. None if
+    # no search reported a count.
     market_total_count: int | None
     # Every tool call made: attempt, name, args, source ("cache", "fixture", "API", or
     # None if it failed), used_api (True if it reached Adzuna, even if it failed),

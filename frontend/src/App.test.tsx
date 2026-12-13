@@ -2,10 +2,13 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 // Real output of the agent, so the page is tested with what the API sends.
-import json from "../../samples/clear_data_analyst_bangalore/brief.json";
+import sample from "../../samples/clear_data_analyst_bangalore/brief.json";
 import markdown from "../../samples/clear_data_analyst_bangalore/brief.md?raw";
 import App from "./App";
 import * as brief from "./brief";
+
+// The sample was saved before the outlook had a confidence.
+const json = { ...sample, hiring_outlook: { ...sample.hiring_outlook, confidence: "Low" } };
 
 const CLARIFY = {
   thread_id: "t1",
@@ -126,13 +129,23 @@ test("the brief shows each insight once, with a coloured badge", async () => {
   await startApp();
   await screen.findByText("Market brief: Data Analyst");
   expect(screen.getAllByText("Insights")).toHaveLength(1);
-  const badges = [...document.querySelectorAll(".badge")];
+  const badges = [...document.querySelectorAll(".insights .badge")];
   expect(badges.map((badge) => badge.textContent)).toEqual(
     json.insights.map((insight) => insight.confidence),
   );
   expect(badges[0].className).toBe("badge badge-medium");
   expect(screen.getAllByText(json.insights[3].text)).toHaveLength(1);
   expect(screen.getByText("Run notes")).toBeTruthy();
+});
+
+test("the outlook shows once, with its confidence badge and reason", async () => {
+  mockReplies(DONE);
+  await startApp();
+  const heading = await screen.findByText(`Hiring outlook: ${json.hiring_outlook.label}`);
+  const badge = heading.parentElement!.querySelector(".badge")!;
+  expect([badge.textContent, badge.className]).toEqual(["Low", "badge badge-low"]);
+  expect(screen.getAllByText(/^Hiring outlook/)).toHaveLength(1);
+  expect(screen.getAllByText(json.hiring_outlook.reason)).toHaveLength(1);
 });
 
 test("both files can be downloaded in full", async () => {

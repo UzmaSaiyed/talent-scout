@@ -185,6 +185,13 @@ textarea:disabled {
   font-size: 1.5rem;
 }
 
+.outlook {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+}
+
 .insights {
   margin: 0.75rem 0 0;
   padding: 0;

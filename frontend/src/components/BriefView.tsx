@@ -1,13 +1,15 @@
 import Markdown from "react-markdown";
 import { downloadFile, splitMarkdown } from "../brief";
-import type { BriefResponse, Insight } from "../types";
+import type { BriefResponse, Confidence, Insight } from "../types";
+
+function Badge({ confidence }: { confidence: Confidence }) {
+  return <span className={`badge badge-${confidence.toLowerCase()}`}>{confidence}</span>;
+}
 
 function InsightItem({ insight }: { insight: Insight }) {
   return (
     <li>
-      <span className={`badge badge-${insight.confidence.toLowerCase()}`}>
-        {insight.confidence}
-      </span>
+      <Badge confidence={insight.confidence} />
       <div>
         <div>{insight.text}</div>
         <div className="hint">
@@ -20,6 +22,7 @@ function InsightItem({ insight }: { insight: Insight }) {
 
 export function BriefView({ brief }: { brief: BriefResponse }) {
   const { before, after } = splitMarkdown(brief.markdown);
+  const outlook = brief.json.hiring_outlook;
 
   function downloadJson() {
     const content = JSON.stringify(brief.json, null, 2) + "\n";
@@ -41,6 +44,11 @@ export function BriefView({ brief }: { brief: BriefResponse }) {
         </button>
       </div>
       <Markdown>{before}</Markdown>
+      <div className="outlook">
+        <h2>Hiring outlook: {outlook.label}</h2>
+        <Badge confidence={outlook.confidence} />
+      </div>
+      <p>{outlook.reason}</p>
       <h2>Insights</h2>
       <p className="hint">
         Badges show the confidence. Below each insight are its source and the number of postings

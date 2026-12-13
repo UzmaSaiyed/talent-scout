@@ -237,6 +237,29 @@ def dedupe(postings: list[Posting]) -> list[Posting]:
     return unique
 
 
+def searched_titles(tool_calls: list[dict[str, Any]]) -> list[str]:
+    """Return the titles whose search succeeded, each once, in the order searched."""
+    # A failed search, which has no source, found nothing out, so its title still counts as new.
+    titles = [clean(call["args"].get("what")) for call in tool_calls if call["source"]]
+    return list(dict.fromkeys(titles))
+
+
+def titles_for_attempt(
+    plan: SearchPlan, tool_calls: list[dict[str, Any]], attempt: int
+) -> tuple[list[str], list[str]]:
+    """Return the titles to search in this attempt, and which of them are new.
+
+    The first attempt searches the whole plan. A broadened one searches two: the first title,
+    because the area and period are new, and the first title that was not searched before.
+    """
+    titles, done = plan.title_variants, searched_titles(tool_calls)
+    if attempt == 1:
+        return titles, titles
+    new = [title for title in titles[1:] if clean(title) not in done][:1]
+    # With no title left, the next one is at least searched in the new area.
+    return [titles[0], *(new or titles[1:2])], new
+
+
 def keywords(text: str) -> set[str]:
     """Return the words in a title that describe the job."""
     # "+" and "#" are kept so that C++ and C# stay distinct from C.

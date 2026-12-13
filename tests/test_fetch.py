@@ -14,6 +14,8 @@ from src.fetch import (
     parse_posting,
     parse_postings,
     run_searches,
+    searched_titles,
+    titles_for_attempt,
 )
 from src.state import SearchPlan
 from src.tools import ApiError, search_jobs
@@ -120,6 +122,41 @@ def test_filter_relevant(posting):
 
 def test_filter_relevant_keeps_all_without_keywords(posting):
     assert filter_relevant([posting], ["Senior"]) == [posting]
+
+
+def past_calls(*titles, source="cache"):
+    """Return one earlier search per title; a source of None means that it failed."""
+    return [{"args": {"what": title}, "source": source} for title in titles]
+
+
+def test_searched_titles_leaves_out_repeats_and_failures():
+    calls = past_calls("Data  Analyst", "data analyst", "bi analyst") + [
+        {"args": {}, "source": None}, *past_calls("nurse", source=None)
+    ]
+    assert searched_titles(calls) == ["data analyst", "bi analyst"]
+
+
+@pytest.mark.parametrize(
+    "attempt, calls, titles, new",
+    [
+        (1, [], ["A", "b", "c", "d"], ["A", "b", "c", "d"]),
+        (2, past_calls("a", "b"), ["A", "c"], ["c"]),
+        (3, past_calls("a", "b", "a", "c"), ["A", "d"], ["d"]),
+        # A failed search taught us nothing, so the title is still new.
+        (2, past_calls("a") + past_calls("b", source=None), ["A", "b"], ["b"]),
+        # Nothing new is left, so the second title is tried in the wider area.
+        (3, past_calls("a", "b", "c", "d"), ["A", "b"], []),
+        # The first title is always the first call, even if it was never searched.
+        (2, [], ["A", "b"], ["b"]),
+    ],
+)
+def test_titles_for_attempt(attempt, calls, titles, new):
+    plan = PLAN.model_copy(update={"title_variants": ["A", "b", "c", "d"]})
+    assert titles_for_attempt(plan, calls, attempt) == (titles, new)
+
+
+def test_titles_for_attempt_with_a_single_title():
+    assert titles_for_attempt(PLAN, past_calls("data analyst"), 2) == (["data analyst"], [])
 
 
 def titles_args(*titles):

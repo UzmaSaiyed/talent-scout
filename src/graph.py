@@ -17,7 +17,14 @@ from langgraph.types import Overwrite, Send, interrupt
 from src.brief import MarketBrief, brief_messages, build_brief
 from src.clarity import ClarityCheck, build_messages, merge_requests
 from src.extract import extract_batch
-from src.fetch import dedupe, filter_recent, filter_relevant, parse_postings, run_searches
+from src.fetch import (
+    dedupe,
+    filter_recent,
+    filter_relevant,
+    parse_postings,
+    run_searches,
+    titles_for_attempt,
+)
 from src.llm import describe_error, get_llm, get_models, start_run
 from src.planning import (
     BroadenDraft,
@@ -222,10 +229,18 @@ def approve_plan(state: AgentState, config: RunnableConfig) -> AgentState:
     }
 
 
-def largest_search(tool_calls: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Return the search with the most matches on Adzuna, or None if no count is known."""
+def largest_search(
+    tool_calls: list[dict[str, Any]], max_days_old: int
+) -> dict[str, Any] | None:
+    """Return the search with the most matches on Adzuna, or None if no count is known.
+
+    Searches with this age limit, which is the final plan's, win over any others.
+    """
     counted = [call for call in tool_calls if call["total_count"] is not None]
-    return max(counted, key=lambda call: call["total_count"], default=None)
+    # Otherwise the brief could give a count from the shorter period searched at first.
+    final = [call for call in counted if call["args"].get("max_days_old") == max_days_old]
+    # max() keeps the first of equals, so reversed makes it the latest, widest search.
+    return max(reversed(final or counted), key=lambda call: call["total_count"], default=None)
 
 
 def add_usable(state: AgentState, raw_jobs: list[Any]) -> tuple[list[Posting], str]:
@@ -253,22 +268,31 @@ def add_usable(state: AgentState, raw_jobs: list[Any]) -> tuple[list[Posting], s
 
 def fetch_postings(state: AgentState) -> AgentState:
     """Run the plan's searches and add the usable postings to the state."""
-    attempts = state["fetch_attempts"] + 1
+    attempts, plan = state["fetch_attempts"] + 1, state["search_plan"]
+    titles, new = titles_for_attempt(plan, state["tool_calls"], attempts)
+    title_notes = []
+    if attempts > 1:
+        title_notes.append(
+            f"attempt {attempts}: repeating {titles[0]!r} in the wider search; "
+            f"new titles: {', '.join(new) or 'none'}"
+        )
     # Counts the same postings as route_after_fetch, so both agree on what is enough.
     llm_notes: list[str] = []
     results = run_searches(
         get_llm(llm_notes),
-        state["search_plan"],
+        # Only here: the state keeps every title, because the relevance filter needs them.
+        plan.model_copy(update={"title_variants": titles}),
         lambda raw_jobs: len(add_usable(state, raw_jobs)[0]),
     )
     postings, summary = add_usable(state, results.raw_jobs)
 
     tool_calls = state["tool_calls"] + [{"attempt": attempts} | call for call in results.calls]
     # The maximum, not the sum, because the same posting can match several searches.
-    largest = largest_search(tool_calls)
+    largest = largest_search(tool_calls, plan.max_days_old)
 
     run_api_calls = sum(call["used_api"] for call in tool_calls)
     notes = [
+        *title_notes,
         *llm_notes,
         *results.notes,
         f"attempt {attempts}: {summary}",
@@ -379,7 +403,7 @@ def compute_stats(state: AgentState) -> AgentState:
     salary = salary_summary(postings, currency)
     share = salary["disclosure_share"]
     share_consistent = share_is_consistent(share, len(postings))
-    largest = largest_search(state["tool_calls"])
+    largest = largest_search(state["tool_calls"], state["search_plan"].max_days_old)
     stats = {
         "demand": {
             "market_total_count": state["market_total_count"],

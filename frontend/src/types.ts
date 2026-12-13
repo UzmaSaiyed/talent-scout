@@ -33,7 +33,11 @@ export interface MarketBrief {
   summary: string;
   insights: Insight[];
   recommendations: { job_title: string; salary_band: SalaryBand; top_skills: string[] };
-  hiring_outlook: { label: "Favourable" | "Competitive" | "Hard to fill"; reason: string };
+  hiring_outlook: {
+    label: "Favourable" | "Competitive" | "Hard to fill";
+    confidence: Confidence;
+    reason: string;
+  };
   run_notes: RunNotes;
 }
 

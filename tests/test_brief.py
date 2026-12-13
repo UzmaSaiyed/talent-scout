@@ -32,6 +32,7 @@ from src.brief import (
     make_run_notes,
     missing_problem,
     no_dominance_text,
+    no_postings_text,
     partial_pay_text,
     pay_evidence,
     pay_is_clear,
@@ -67,10 +68,17 @@ def skill(name, share=0.5, confidence="Medium"):
     }
 
 
-def tool_call(source, results=50, used_api=None):
+NOT_ENOUGH = (
+    "Not enough postings to judge the market; this label is a default, not a finding."
+)
+
+
+def tool_call(source, results=50, used_api=None, what="data analyst"):
     """Return a search from this source; None means that it failed."""
     used_api = source == "API" if used_api is None else used_api
-    return {"source": source, "result_count": results, "used_api": used_api}
+    return {
+        "source": source, "result_count": results, "used_api": used_api, "args": {"what": what}
+    }
 
 
 def make_stats(total=632, sample=40, last_14=12, last_30=40, share=0.5, spread=0.4, **salary):
@@ -174,7 +182,9 @@ def test_python_overwrites_everything_but_the_text():
         "salary_band": {"min": 800_000, "max": 1_200_000, "currency": "INR", "period": "year"},
         "top_skills": ["sql", "aws s3", "excel"],
     }
-    assert brief.hiring_outlook.label == "Favourable"
+    # The draft says "Hard to fill" and High.
+    outlook = brief.hiring_outlook
+    assert (outlook.label, outlook.confidence) == ("Favourable", "Medium")
     assert brief.run_notes.model_dump() == {
         "questions_asked": ["Which city?"],
         "answers_given": ["Bangalore"],
@@ -287,9 +297,11 @@ def test_brief_without_any_data():
     assert [item.evidence for item in brief.insights] == ["salary"]
     assert brief.recommendations.salary_band.min is None
     assert brief.recommendations.top_skills == []
-    assert brief.hiring_outlook.label == "Competitive"
-    # The LLM's reason is not used, because there is nothing it could be based on.
-    assert brief.hiring_outlook.reason.startswith("There is not enough data")
+    # The LLM's reason and summary are not used, because there is nothing to base them on.
+    assert brief.hiring_outlook.model_dump() == {
+        "label": "Competitive", "confidence": "Low", "reason": NOT_ENOUGH
+    }
+    assert brief.summary == "No postings found for Data Analyst in Bangalore over 30 days."
     assert problems == [
         "not enough data for a hiring outlook",
         "skills found: 0, fewer than the 3 wanted",
@@ -351,7 +363,7 @@ def test_insights_need_one_sentence(count, valid):
 
 
 def test_choose_texts_returns_only_the_wanted_ones():
-    outlook = Outlook("Competitive", ["pay is unclear"])
+    outlook = Outlook("Competitive", ["pay is unclear"], "Medium")
     texts, problems = choose_texts(make_state(), DEFAULT_DRAFT, outlook, ["reason"])
     assert (texts, problems) == (
         {"reason": fill(DEFAULT_DRAFT.hiring_outlook.reason, placeholder_values(make_state()))},
@@ -404,10 +416,50 @@ def test_hiring_outlook_rule(total, last_14, share, spread, label):
     assert f"({total:,})" in outlook.signals[0]
 
 
-@pytest.mark.parametrize("total, sample", [(None, 40), (632, 0)])
+@pytest.mark.parametrize("total, sample", [(None, 40), (632, 0), (None, 0)])
 def test_hiring_outlook_is_neutral_without_data(total, sample):
     outlook = hiring_outlook(make_stats(total, sample))
-    assert (outlook.label, outlook.enough_data) == ("Competitive", False)
+    assert (outlook.label, outlook.confidence, outlook.enough_data) == ("Competitive", "Low", False)
+    # With 40 postings the count is what is missing, so "not enough postings" would be wrong.
+    assert (signal_sentence(outlook) == NOT_ENOUGH) == (sample == 0)
+
+
+@pytest.mark.parametrize(
+    "sample, label, rating",
+    [(4, "Competitive", "Low"), (9, "Competitive", "Low"), (10, "Hard to fill", "Medium")],
+)
+def test_fewer_than_ten_postings_give_the_default_outlook(sample, label, rating):
+    # These signals are worth 4 points, so the rule alone would say "Hard to fill".
+    stats = make_stats(5000, sample, last_14=sample, last_30=sample, share=0.1, spread=None)
+    brief, problems = build_brief(make_state(stats), DEFAULT_DRAFT, [])
+    outlook = brief.hiring_outlook
+    assert (outlook.label, outlook.confidence) == (label, rating)
+    assert (outlook.reason == NOT_ENOUGH) == (sample < 10)
+    assert ("not enough data for a hiring outlook" in problems) == (sample < 10)
+
+
+def test_outlook_confidence_is_never_high():
+    assert hiring_outlook(make_stats(sample=500, last_30=500)).confidence == "Medium"
+
+
+WIDER_PLAN = SearchPlan(title_variants=["data analyst"], country="in", max_days_old=60)
+
+
+@pytest.mark.parametrize(
+    "location, where, text",
+    [
+        ("Shimla", None, "in Shimla, even after widening to the whole country (IN) over 60 days."),
+        ("Shimla", "Himachal", "in Shimla, even after widening to Himachal over 60 days."),
+        (None, None, "in the whole country (IN) over 60 days."),
+    ],
+)
+def test_no_postings_text(location, where, text):
+    state = make_state(
+        request=HiringRequest(role="Marine Biologist", location=location),
+        search_plan=WIDER_PLAN.model_copy(update={"where": where}),
+        fetch_attempts=3,
+    )
+    assert no_postings_text(state) == f"No postings found for Marine Biologist {text}"
 
 
 def test_hiring_outlook_without_recent_postings():
@@ -416,7 +468,7 @@ def test_hiring_outlook_without_recent_postings():
 
 
 def test_signal_sentence():
-    outlook = Outlook("Competitive", ["many postings", "pay in INR"])
+    outlook = Outlook("Competitive", ["many postings", "pay in INR"], "Medium")
     assert signal_sentence(outlook) == "Many postings; pay in INR."
 
 
@@ -486,11 +538,22 @@ def test_salary_band_is_rounded():
 
 def test_list_assumptions_names_a_wider_search_and_another_currency():
     request = HiringRequest(role="Data Analyst", currency="USD")
-    found = list_assumptions(make_state(request=request, fetch_attempts=3))
-    assert "widened to the whole country, the last 30 days" in found[1]
-    assert found[1].endswith("(this wider plan was not sent for approval)")
+    calls = [
+        tool_call("API"), tool_call("API", what="Data  Analyst"), tool_call(None, 0, what="bi analyst")
+    ]
+    found = list_assumptions(make_state(request=request, fetch_attempts=3, tool_calls=calls))
+    assert "widened to the whole country and the last 30 days" in found[1]
+    # Neither repeated titles nor the one whose search failed.
+    assert found[1].endswith(
+        "titles searched: data analyst (this wider plan was not sent for approval)"
+    )
     assert found[2] == "salaries are in INR, not converted to the requested USD"
     assert found[3:] == list(DEFAULT_ASSUMPTIONS)
+
+
+def test_list_assumptions_when_every_search_failed():
+    found = list_assumptions(make_state(fetch_attempts=3, tool_calls=[tool_call(None, 0)]))
+    assert "titles searched: none (every search failed)" in found[1]
 
 
 def test_default_assumptions_are_always_listed():
@@ -570,6 +633,21 @@ def test_demand_text_for_several_searches():
     assert demand_text(state) == (
         "Adzuna's largest search lists 632 postings for 'Data Analyst' in Bangalore in the last "
         "30 days; this brief analyses 40 postings from 2 searches."
+    )
+
+
+def test_demand_text_uses_the_final_window():
+    stats = make_stats(212, 49)
+    stats["demand"]["search"]["max_days_old"] = 60
+    text = demand_text(make_state(stats, search_plan=WIDER_PLAN))
+    assert text == "Adzuna lists 212 postings in the last 60 days; this brief analyses 49 of them."
+
+
+def test_demand_text_does_not_claim_the_final_window_for_an_older_count():
+    # The count comes from a 30-day search, because no search with 60 days succeeded.
+    assert demand_text(make_state(make_stats(212, 49), search_plan=WIDER_PLAN)) == (
+        "Adzuna lists 212 postings for 'Data Analyst' in Bangalore; "
+        "this brief analyses 49 postings from the last 60 days."
     )
 
 
