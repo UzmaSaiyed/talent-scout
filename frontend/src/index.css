@@ -87,6 +87,10 @@ textarea {
   resize: vertical;
 }
 
+input[aria-invalid="true"] {
+  border-color: #b91c1c;
+}
+
 button {
   padding: 0.55rem 1.1rem;
   color: white;
@@ -172,6 +176,13 @@ textarea:disabled {
   background: #fef2f2;
   border: 1px solid #fca5a5;
   border-radius: 8px;
+}
+
+/* For a limit, which is nobody's mistake. */
+.error.notice {
+  color: #713f12;
+  background: #fffbeb;
+  border-color: #fcd34d;
 }
 
 .downloads {
