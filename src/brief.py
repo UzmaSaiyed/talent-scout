@@ -24,7 +24,7 @@ from src.stats import (
 )
 
 Confidence = Literal["High", "Medium", "Low"]
-Evidence = Literal["demand", "salary", "disclosure", "recency", "employers", "skew", "skills"]
+Evidence = Literal["demand", "salary", "recency", "employers", "skew", "skills"]
 OutlookLabel = Literal["Favourable", "Competitive", "Hard to fill"]
 
 # Skills recommended in the brief.
@@ -58,7 +58,6 @@ DEFAULT_ASSUMPTIONS = (
 REQUIRED = {
     "summary": ("role", "place", "window", "sample_size", "outlook"),
     "salary": ("salary_median", "salary_base"),
-    "disclosure": ("disclosure",),
     "recency": ("recent_postings", "recent_window"),
     "employers": ("top_employer",),
     "reason": ("market_total", "recent_postings", "recent_window", "pay_evidence"),
@@ -105,6 +104,8 @@ Text
   outlook label.
 - insights: exactly one for each name listed under "insights", with that name as its
   evidence. The other insights are written for you.
+- The salary insight also tells how many postings disclose pay, since no other insight does:
+  say that {salary_base} disclose a usable salary, and give the median if it is listed.
 - recommendations.job_title: the best title to advertise, copied from "job_titles".
 - hiring_outlook: copy the label from "outlook". Write the reason as one sentence that
   explains this label from the signals given and cites the numbers behind them.
@@ -233,6 +234,16 @@ def pay_evidence(stats: dict[str, Any]) -> str:
     return f"{disclosed} give pay and {detail}"
 
 
+def partial_pay_text(stats: dict[str, Any]) -> str:
+    """Say how many postings give any pay, if that is more than give a usable salary."""
+    salary = stats["salary"]
+    # Usually the same number, and then the salary insight has already stated it.
+    if salary["n_disclosed"] <= salary["n_with_salary"]:
+        return ""
+    disclosed = share_text(salary["n_disclosed"], stats["demand"]["sample_size"])
+    return f" Some pay information is given in {disclosed}."
+
+
 def pay_is_clear(salary: dict[str, Any]) -> bool:
     """Tell whether the postings show a going rate: enough of them give pay, and it agrees."""
     share = salary["disclosure_share"]
@@ -326,16 +337,14 @@ def insight_ratings(
         ratings["demand"] = (total, confidence(total, False))
     # Always included: the reader must know when there is no reliable salary band.
     ratings["salary"] = (salary["n_with_salary"], salary["confidence"])
-    if salary["disclosure_share"] is not None:
-        ratings["disclosure"] = (sample, salary["disclosure_confidence"])
     share = recent_share(recency)
     if share is not None:
         ratings["recency"] = rate_share(share, recency["last_30_days"])
     if stats["top_employers"]:
         employer = top_employer(stats)
-        ratings["employers"] = rate_share((employer["count"] if employer else 1) / sample, sample)
-        if skew_text(stats):
-            ratings["skew"] = ratings["employers"]
+        # Only one of the two, because both give the top employer's share.
+        name: Evidence = "skew" if skew_text(stats) else "employers"
+        ratings[name] = rate_share((employer["count"] if employer else 1) / sample, sample)
     if analysis["top_skills"]:
         # The insight names only the top skill; see top_skill_text().
         ratings["skills"] = (analysis["analysed_count"], analysis["top_skills"][0]["confidence"])
@@ -392,7 +401,6 @@ def placeholder_values(state: AgentState) -> dict[str, str]:
         values["salary_median"] = f"{currency} {salary['median']:,.0f}"
         values["salary_band"] = f"{currency} {salary['p25']:,.0f} to {salary['p75']:,.0f}"
     if salary["disclosure_share"] is not None:
-        values["disclosure"] = share_text(salary["n_disclosed"], sample)
         values["pay_evidence"] = pay_evidence(stats)
     if recent_share(stats["recency"]) is not None:
         values["recent_postings"] = recent_text(stats)
@@ -473,19 +481,18 @@ def standard_texts(values: dict[str, str], outlook: Outlook) -> dict[str, str]:
     if "salary_band" in values:
         pay = "The middle half of advertised salaries is {salary_band} a year"
         salary = (
-            "The median advertised salary is {salary_median} a year, based on {salary_base}. "
+            "{salary_base} disclose a usable salary, with a median of {salary_median} a year. "
             f"{pay}."
         )
         pay = f"{pay}, based on {{salary_base}}."
     else:
-        pay = salary = "{salary_base} give a usable salary, too few for a salary band."
+        pay = salary = "{salary_base} disclose a usable salary, too few for a salary band."
     return {
         "summary": (
             "This brief covers {sample_size} for {role} in {place} from {window}. "
             f"{pay} The hiring outlook is {{outlook}}."
         ),
         "salary": salary,
-        "disclosure": "{disclosure} give pay information.",
         "recency": "{recent_postings} were posted in {recent_window}.",
         "employers": "The top employer is {top_employer}.",
         "reason": signal_sentence(outlook),
@@ -519,9 +526,8 @@ def text_problem(text: str, values: dict[str, str], names: list[str]) -> str | N
     # Longest first, so that "S3" does not break up "S3 Glacier 2".
     for name in sorted(names, key=len, reverse=True):
         rest = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", " ", rest, flags=re.IGNORECASE)
-    number = NUMBER.search(rest)
-    if number:
-        return f"it contains its own number ({number[0]!r})"
+    if NUMBER.search(rest):
+        return "it contained a number not found in the stats"
     # It could contradict the tag, which is set in Python.
     if re.search(r"\bconfidence\b", rest, re.IGNORECASE):
         return "it mentions confidence"
@@ -582,7 +588,7 @@ def choose_texts(
         )
         # A failed LLM call is reported once, not again for every text.
         if problem and draft:
-            problems.append(f"the LLM's {name} text was replaced, because {problem}")
+            problems.append(f"Replaced LLM text for '{name}': {problem}.")
         texts[name] = fill(standard[name] if problem else text, values)
     return texts, problems
 
@@ -704,11 +710,12 @@ def build_brief(
     if not outlook.enough_data:
         problems.append("not enough data for a hiring outlook")
 
+    texts["salary"] += partial_pay_text(stats)
     if salary["confidence"] == "Low":
         texts["salary"] += f" Salary confidence is Low: {salary['confidence_reason']}."
     if "skills" in texts:
         texts["skills"] += f" Note: {analysis['skill_share_caveat']}"
-    skills = [item["skill"] for item in analysis["top_skills"][:MAX_SKILLS]]
+    skills = [item["label"] for item in analysis["top_skills"][:MAX_SKILLS]]
     if len(skills) < MIN_SKILLS:
         problems.append(f"skills found: {len(skills)}, fewer than the {MIN_SKILLS} wanted")
 

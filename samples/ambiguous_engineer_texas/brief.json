@@ -1,46 +1,34 @@
 {
-  "summary": "We analysed 49 postings for Software Engineer in Austin from the last 30 days. The hiring outlook is Hard to fill.",
+  "summary": "We analysed 48 postings for Software Engineer in Austin from the last 30 days. The hiring outlook is Hard to fill.",
   "insights": [
     {
-      "text": "Adzuna lists 1,063 postings in the last 30 days; this brief analyses 49 of them.",
+      "text": "Adzuna lists 1,063 postings in the last 30 days; this brief analyses 48 of them.",
       "confidence": "Medium",
       "n_postings": 1063,
       "evidence": "demand"
     },
     {
-      "text": "The median advertised salary is USD 169,000, drawn from 6 of 49 postings (12%). Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.345, within the 0.5 limit.",
+      "text": "Only 6 of 48 postings (12%) disclose a usable salary, with a median of USD 169,000. Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.345, within the 0.5 limit.",
       "confidence": "Low",
       "n_postings": 6,
       "evidence": "salary"
     },
     {
-      "text": "Salary is disclosed in 6 of 49 postings (12%).",
+      "text": "42 of 48 postings (88%) were posted in the last 14 days, reflecting high recent market activity.",
       "confidence": "High",
-      "n_postings": 49,
-      "evidence": "disclosure"
-    },
-    {
-      "text": "42 of 49 postings (86%) were posted in the last 14 days.",
-      "confidence": "High",
-      "n_postings": 49,
+      "n_postings": 48,
       "evidence": "recency"
     },
     {
-      "text": "The top employer is Elastic with 12 of 49 postings (24%).",
+      "text": "Sample skewed: Elastic posts 12 of 48 (25%), so skills and pay may reflect that employer.",
       "confidence": "High",
-      "n_postings": 49,
-      "evidence": "employers"
-    },
-    {
-      "text": "Sample skewed: Elastic posts 12 of 49 (24%), so skills and pay may reflect that employer.",
-      "confidence": "High",
-      "n_postings": 49,
+      "n_postings": 48,
       "evidence": "skew"
     },
     {
-      "text": "The most frequently required skill is c++ (6 of 49, 12%). Note: descriptions are truncated, so shares are a lower bound.",
+      "text": "C++ is among the most requested skills (5 of 48, 10%). Note: descriptions are truncated, so shares are a lower bound.",
       "confidence": "Medium",
-      "n_postings": 49,
+      "n_postings": 48,
       "evidence": "skills"
     }
   ],
@@ -53,35 +41,36 @@
       "period": "year"
     },
     "top_skills": [
-      "c++",
-      "java",
-      "python",
-      "linux",
+      "C++",
+      "Java",
+      "Python",
+      "Linux",
       "dbt"
     ]
   },
   "hiring_outlook": {
     "label": "Hard to fill",
-    "reason": "Adzuna lists 1,063 postings for 'software engineer' in Austin, 42 of 49 postings (86%) were posted in the last 14 days, and advertised pay is unclear: 6 of 49 postings (12%) give pay and the middle half of salaries spans 34% of the median."
+    "reason": "Adzuna lists 1,063 postings for 'software engineer' in Austin, 42 of 48 postings (88%) were posted in the last 14 days, and advertised pay is unclear: 6 of 48 postings (12%) give pay and the middle half of salaries spans 34% of the median."
   },
   "run_notes": {
     "questions_asked": [
       "Which engineering discipline, e.g. software, mechanical or civil?",
-      "Should we search all of Texas or a specific city?",
-      "Which city: Austin, Dallas, Houston, or all of Texas?"
+      "Should we search all of Texas or a specific city?"
     ],
     "answers_given": [
       "software",
-      "city in texas",
       "austin"
     ],
+    "plan_review": [
+      "plan approved by the user"
+    ],
     "data_source": "Adzuna job postings, Austin",
-    "time_window": "last 30 days (postings dated 2026-11-12 to 2026-12-11)",
-    "postings_analysed": 49,
+    "time_window": "last 30 days (postings dated 2026-11-13 to 2026-12-11)",
+    "postings_analysed": 48,
     "api_calls": 0,
     "served_from_cache": true,
     "assumptions": [
-      "Sample skewed: Elastic posts 12 of 49 (24%), so skills and pay may reflect that employer",
+      "Sample skewed: Elastic posts 12 of 48 (25%), so skills and pay may reflect that employer",
       "salaries are annualised: hourly, daily and monthly pay is converted to a yearly amount",
       "descriptions are truncated by Adzuna, so skill shares are a lower bound",
       "Adzuna is the only source, so jobs advertised only elsewhere are missing",

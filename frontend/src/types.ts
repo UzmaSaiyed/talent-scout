@@ -6,7 +6,7 @@ export interface Insight {
   text: string;
   confidence: Confidence;
   n_postings: number;
-  evidence: "demand" | "salary" | "disclosure" | "recency" | "employers" | "skew" | "skills";
+  evidence: "demand" | "salary" | "recency" | "employers" | "skew" | "skills";
 }
 
 export interface SalaryBand {

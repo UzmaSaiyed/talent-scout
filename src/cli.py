@@ -145,7 +145,7 @@ def print_list(heading: str, lines: list[str]) -> None:
 def format_skill(item: dict[str, Any]) -> str:
     """Show how many postings name a skill, and how far the share can be trusted."""
     return (
-        f"{item['skill']}: {item['count']} ({item['share']:.0%}) | "
+        f"{item['label']}: {item['count']} ({item['share']:.0%}) | "
         f"{item['confidence']} ({item['confidence_reason']})"
     )
 

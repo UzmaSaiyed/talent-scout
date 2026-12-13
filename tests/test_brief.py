@@ -32,6 +32,7 @@ from src.brief import (
     make_run_notes,
     missing_problem,
     no_dominance_text,
+    partial_pay_text,
     pay_evidence,
     pay_is_clear,
     placeholder_values,
@@ -55,7 +56,9 @@ from src.state import HiringRequest, Posting, SearchPlan
 from src.stats import NO_DOMINANT_EMPLOYER
 from tests.conftest import DEFAULT_DRAFT, NOW
 
-ALL_INSIGHTS = ["demand", "salary", "disclosure", "recency", "employers", "skills"]
+UNKNOWN_NUMBER = "it contained a number not found in the stats"
+
+ALL_INSIGHTS = ["demand", "salary", "recency", "employers", "skills"]
 
 
 def skill(name, share=0.5, confidence="Medium"):
@@ -162,7 +165,6 @@ def test_python_overwrites_everything_but_the_text():
     assert rated == [
         ("demand", 632, "Medium"),
         ("salary", 20, "Medium"),
-        ("disclosure", 40, "High"),
         ("recency", 40, "High"),
         ("employers", 40, "High"),
         ("skills", 38, "Medium"),
@@ -198,7 +200,7 @@ def test_valid_text_is_kept_with_its_placeholders_filled():
     brief, problems = build_brief(make_state(), draft, [])
     # "Half" counts as a number word, so this one text is replaced.
     assert problems == [
-        "the LLM's salary text was replaced, because it contains its own number ('Half')"
+        "Replaced LLM text for 'salary': it contained a number not found in the stats."
     ]
     assert brief.summary == (
         "Data Analyst in Bangalore: 40 postings, the last 30 days. Outlook: Favourable."
@@ -210,7 +212,7 @@ def test_valid_text_is_kept_with_its_placeholders_filled():
     )
     assert insight(brief, "employers").text == "3M with 4 of 40 postings (10%) leads."
     assert insight(brief, "salary").text == (
-        "The median advertised salary is INR 1,000,000 a year, based on 20 of 40 postings (50%). "
+        "20 of 40 postings (50%) disclose a usable salary, with a median of INR 1,000,000 a year. "
         "The middle half of advertised salaries is INR 800,000 to 1,200,000 a year."
     )
 
@@ -219,7 +221,7 @@ def test_an_insight_the_llm_left_out_gets_standard_text():
     draft = draft_with()
     draft.insights = [item for item in draft.insights if item.evidence != "recency"]
     brief, problems = build_brief(make_state(), draft, [])
-    assert problems == ["the LLM's recency text was replaced, because it is missing"]
+    assert problems == ["Replaced LLM text for 'recency': it is missing."]
     assert insight(brief, "recency").text == (
         "12 of 40 postings (30%) were posted in the last 14 days."
     )
@@ -294,6 +296,14 @@ def test_brief_without_any_data():
     ]
 
 
+def test_recommended_skills_use_their_display_names():
+    state = make_state()
+    for item, label in zip(state["analysis"]["top_skills"], ("SQL", "AWS S3", "Excel")):
+        item["label"] = label
+    brief, _ = build_brief(state, DEFAULT_DRAFT, [])
+    assert brief.recommendations.top_skills == ["SQL", "AWS S3", "Excel"]
+
+
 def test_only_five_skills_are_recommended():
     brief, _ = build_brief(make_state(skills="abcdefg"), DEFAULT_DRAFT, [])
     assert brief.recommendations.top_skills == list("abcde")
@@ -308,12 +318,12 @@ def test_only_five_skills_are_recommended():
         ("", "missing"),
         ("Pay is {salary_mean}.", "unknown placeholder 'salary_mean'"),
         ("Pay is {salary median}.", "malformed placeholder"),
-        ("There are 44 postings.", "'4'"),
-        ("S3M hires.", "'3'"),
-        ("Most pay, or 5%, is hidden.", "'5'"),
-        ("Two in ten say so.", "'Two'"),
-        ("Nearly half disclose pay.", "'half'"),
-        ("About fifty employers.", "'fifty'"),
+        ("There are 44 postings.", UNKNOWN_NUMBER),
+        ("S3M hires.", UNKNOWN_NUMBER),
+        ("Most pay, or 5%, is hidden.", UNKNOWN_NUMBER),
+        ("Two in ten say so.", UNKNOWN_NUMBER),
+        ("Nearly half disclose pay.", UNKNOWN_NUMBER),
+        ("About fifty employers.", UNKNOWN_NUMBER),
         ("This has high confidence.", "mentions confidence"),
         ("{salary_median} is a solid baseline.", "filler phrase 'solid baseline'"),
         ("{salary_median}, helping to benchmark pay.", "filler phrase 'helping to benchmark'"),
@@ -530,6 +540,24 @@ def test_pay_evidence_without_a_median():
     )
 
 
+@pytest.mark.parametrize(
+    "disclosed, text",
+    [(20, ""), (26, " Some pay information is given in 26 of 40 postings (65%).")],
+)
+def test_partial_pay_text(disclosed, text):
+    stats = make_stats(n_disclosed=disclosed)
+    assert partial_pay_text(stats) == text
+    brief, _ = build_brief(make_state(stats), DEFAULT_DRAFT, [])
+    assert insight(brief, "salary").text == f"LLM: INR 1,000,000 from 20 of 40 postings (50%).{text}"
+
+
+@pytest.mark.parametrize("draft", [DEFAULT_DRAFT, None])
+def test_only_the_salary_insight_tells_how_many_postings_disclose_pay(draft):
+    stats = make_stats(sample=49, last_30=49, share=6 / 49, n_with_salary=6)
+    brief, _ = build_brief(make_state(stats), draft, [])
+    assert [i.evidence for i in brief.insights if "6 of 49" in i.text] == ["salary"]
+
+
 def test_demand_text_for_one_search():
     state = make_state(make_stats(212, 49))
     assert demand_text(state) == (
@@ -588,7 +616,7 @@ def test_skew_text_without_a_top_employer(top):
     assert skew_text(no_data_state()["stats"]) is None
 
 
-def test_skewed_sample_is_an_insight_and_an_assumption():
+def test_skewed_sample_replaces_the_employer_insight():
     # Braces in the name must not be taken for a placeholder.
     state = make_state(employer_stats([{"company": "Elastic {x}", "count": 12}]))
     brief, problems = build_brief(state, DEFAULT_DRAFT, [])
@@ -597,19 +625,19 @@ def test_skewed_sample_is_an_insight_and_an_assumption():
         "so skills and pay may reflect that employer"
     )
     assert problems == []
-    assert [item.evidence for item in brief.insights] == [*ALL_INSIGHTS[:5], "skew", "skills"]
+    assert [item.evidence for item in brief.insights] == ["demand", "salary", "recency", "skew", "skills"]
     skew = insight(brief, "skew")
     assert (skew.text, skew.n_postings, skew.confidence) == (f"{text}.", 49, "High")
     assert text in brief.run_notes.assumptions
     # A warning only: no posting is dropped, and the LLM does not write it.
     assert brief.run_notes.postings_analysed == state["analysis"]["posting_count"]
-    assert "skew" not in llm_text_names(state)
+    assert not {"skew", "employers"} & set(llm_text_names(state))
 
 
 def test_balanced_sample_has_no_skew_warning():
     state = make_state(employer_stats([{"company": "Elastic", "count": 9}]))
     brief, _ = build_brief(state, DEFAULT_DRAFT, [])
-    assert "skew" not in [item.evidence for item in brief.insights]
+    assert [item.evidence for item in brief.insights] == ALL_INSIGHTS
     assert not any("skewed" in text for text in brief.run_notes.assumptions)
 
 
@@ -626,7 +654,7 @@ def test_values_the_llm_wrote_out_are_accepted_only_if_exact():
     assert (insight(brief, "recency").text, problems) == (exact, [])
     for changed in (exact.replace("12", "13"), exact.replace("30%", "31%"), f"{exact} So 5 hire."):
         _, problems = build_brief(make_state(), draft_with(recency=changed), [])
-        assert len(problems) == 1 and "its own number" in problems[0]
+        assert len(problems) == 1 and UNKNOWN_NUMBER in problems[0]
 
 
 def test_missing_problem_names_what_was_left_out():

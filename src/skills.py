@@ -65,6 +65,70 @@ ALIASES = {
     "azure cloud": "azure",
 }
 
+# The proper way to write common skills, by their normalised name. Every target in ALIASES is
+# here, because postings may use only an alias, which gives no spelling to copy.
+DISPLAY_NAMES = {
+    name.lower(): name
+    for name in (
+        ".NET",
+        "AWS",
+        "Azure",
+        "C",
+        "C#",
+        "C++",
+        "CSS",
+        "Databricks",
+        "DAX",
+        "Docker",
+        "Excel",
+        "GCP",
+        "Git",
+        "Go",
+        "HTML",
+        "Java",
+        "JavaScript",
+        "Kafka",
+        "Kubernetes",
+        "Linux",
+        "Looker",
+        "Microsoft Office",
+        "MongoDB",
+        "MySQL",
+        "Next.js",
+        "Node.js",
+        "NoSQL",
+        "NumPy",
+        "Oracle",
+        "pandas",
+        "PL/SQL",
+        "PostgreSQL",
+        "Power BI",
+        "Power Query",
+        "PowerPoint",
+        "PySpark",
+        "Python",
+        "R",
+        "React",
+        "Ruby",
+        "Rust",
+        "Salesforce",
+        "SAP",
+        "SAS",
+        "Scala",
+        "scikit-learn",
+        "Snowflake",
+        "Spark",
+        "SQL",
+        "SQL Server",
+        "Tableau",
+        "Terraform",
+        "TypeScript",
+        "VBA",
+        "Vue",
+        "Word",
+    )
+}
+
 # Words too general to advertise or search for. The extraction prompt already excludes them;
 # this catches the ones the model returns anyway. Compared after normalise_skill().
 STOPLIST = frozenset(
@@ -119,7 +183,12 @@ def top_skills(skills_by_posting: list[list[str]], n: int = TOP_SKILLS) -> list[
 
 
 def skill_label(skill: str, spellings: Counter[str]) -> str:
-    """Return the most common way to write a skill, e.g. "SQL" for "sql"."""
+    """Return the proper way to write a skill, e.g. "SQL" for "sql".
+
+    A skill that is not in DISPLAY_NAMES is written the way most postings write it.
+    """
+    if skill in DISPLAY_NAMES:
+        return DISPLAY_NAMES[skill]
     # Aliases do not count: "Postgres" is not a spelling of "postgresql".
     found = [name for name in spellings if clean(name) == skill]
     # Ties go to the first in sort order, which puts capitals before lowercase.

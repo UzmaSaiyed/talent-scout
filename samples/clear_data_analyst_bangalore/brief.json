@@ -8,19 +8,13 @@
       "evidence": "demand"
     },
     {
-      "text": "The median advertised salary is INR 1,275,000, calculated from 6 of 49 postings (12%). Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.363, within the 0.5 limit.",
+      "text": "Only 6 of 49 postings (12%) disclose a usable salary, with a median of INR 1,275,000. Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.363, within the 0.5 limit.",
       "confidence": "Low",
       "n_postings": 6,
       "evidence": "salary"
     },
     {
-      "text": "Salary information is disclosed in 6 of 49 postings (12%).",
-      "confidence": "High",
-      "n_postings": 49,
-      "evidence": "disclosure"
-    },
-    {
-      "text": "31 of 49 postings (63%) were posted in the last 14 days.",
+      "text": "31 of 49 postings (63%) were posted in the last 14 days, so rivals are hiring now.",
       "confidence": "High",
       "n_postings": 49,
       "evidence": "recency"
@@ -47,11 +41,11 @@
       "period": "year"
     },
     "top_skills": [
-      "sql",
-      "power bi",
-      "python",
-      "azure",
-      "databricks"
+      "SQL",
+      "Power BI",
+      "Python",
+      "Azure",
+      "Databricks"
     ]
   },
   "hiring_outlook": {

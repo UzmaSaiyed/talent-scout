@@ -11,9 +11,8 @@ Adzuna lists 212 postings for 'data analyst' in Bangalore, 31 of 49 postings (63
 Tags show the confidence, the number of postings behind the finding, and its source.
 
 - **[Medium · n=212 · demand]** Adzuna lists 212 postings in the last 30 days; this brief analyses 49 of them.
-- **[Low · n=6 · salary]** The median advertised salary is INR 1,275,000, calculated from 6 of 49 postings (12%). Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.363, within the 0.5 limit.
-- **[High · n=49 · disclosure]** Salary information is disclosed in 6 of 49 postings (12%).
-- **[High · n=49 · recency]** 31 of 49 postings (63%) were posted in the last 14 days.
+- **[Low · n=6 · salary]** Only 6 of 49 postings (12%) disclose a usable salary, with a median of INR 1,275,000. Salary confidence is Low: 6 usable salaries, fewer than the 10 needed for Medium; IQR/median is 0.363, within the 0.5 limit.
+- **[High · n=49 · recency]** 31 of 49 postings (63%) were posted in the last 14 days, so rivals are hiring now.
 - **[High · n=49 · employers]** No employer dominates: top is Eurofins GSC IT DC with 3 of 49 (6%).
 - **[Medium · n=49 · skills]** SQL is the most requested skill (4 of 49, 8%). Note: descriptions are truncated, so shares are a lower bound.
 
@@ -21,7 +20,7 @@ Tags show the confidence, the number of postings behind the finding, and its sou
 
 - Job title: Data Analyst
 - Salary band: INR 1,100,000 – 1,562,500 per year **[Low]**
-- Top skills: sql, power bi, python, azure, databricks
+- Top skills: SQL, Power BI, Python, Azure, Databricks
 
 ## Run notes
 

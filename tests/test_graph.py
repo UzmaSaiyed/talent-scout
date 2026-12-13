@@ -273,7 +273,7 @@ def test_brief_has_python_numbers_and_is_saved(mock_llm, adzuna_response, output
     assert brief["recommendations"] == {
         "job_title": "Data Analyst",
         "salary_band": {"min": 612500, "max": 1300000, "currency": "INR", "period": "year"},
-        "top_skills": ["sql", "tableau", "zoho"],
+        "top_skills": ["SQL", "Tableau", "Zoho"],
     }
     assert brief["hiring_outlook"]["label"] == "Competitive"
     reason = brief["hiring_outlook"]["reason"]

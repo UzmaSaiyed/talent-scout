@@ -2,7 +2,14 @@ from collections import Counter
 
 import pytest
 
-from src.skills import ALIASES, STOPLIST, normalise_skill, skill_label, top_skills
+from src.skills import (
+    ALIASES,
+    DISPLAY_NAMES,
+    STOPLIST,
+    normalise_skill,
+    skill_label,
+    top_skills,
+)
 from src.stats import share_confidence_reason
 
 
@@ -50,6 +57,12 @@ def test_aliases_are_lowercase_and_never_chained():
         assert alias == alias.lower()
         # Only one lookup is made, so a target must not be an alias itself.
         assert target not in ALIASES
+
+
+def test_display_names_cover_every_alias_target():
+    assert set(ALIASES.values()) <= DISPLAY_NAMES.keys()
+    # A name that normalise_skill() changes would never be looked up.
+    assert all(normalise_skill(name) == name for name in DISPLAY_NAMES)
 
 
 def test_top_skills_counts_each_skill_once_per_posting():
@@ -112,17 +125,23 @@ def test_top_skills_without_skills(skills):
 
 
 @pytest.mark.parametrize(
-    "spellings, label",
+    "skill, spellings, label",
     [
-        ({"SQL": 2, "sql": 1}, "SQL"),
-        ({"SQL": 1, "sql": 1}, "SQL"),
-        ({"MSSQL": 5}, "sql"),  # another name, not a spelling of this one
+        ("sql", {"sql": 5}, "SQL"),
+        ("python", {"PYTHON": 5}, "Python"),
+        ("java", {"java": 1}, "Java"),
+        ("c++", {"C/C++": 5}, "C++"),  # named only by an alias
+        ("power bi", {"PowerBI": 2}, "Power BI"),
+        # Not in DISPLAY_NAMES, so the postings decide.
+        ("dbt", {"dbt": 2, "DBT": 1}, "dbt"),
+        ("dbt", {"dbt": 1, "DBT": 1}, "DBT"),
+        ("dbt", {"dbt Labs": 5}, "dbt"),  # another name, not a spelling of this one
     ],
 )
-def test_skill_label(spellings, label):
-    assert skill_label("sql", Counter(spellings)) == label
+def test_skill_label(skill, spellings, label):
+    assert skill_label(skill, Counter(spellings)) == label
 
 
-def test_top_skills_are_labelled_as_the_postings_write_them():
+def test_top_skills_have_display_names():
     result = top_skills([["Power  BI", "MS Excel"], ["Power BI"], ["PowerBI"]])
-    assert [item["label"] for item in result] == ["Power BI", "excel"]
+    assert [item["label"] for item in result] == ["Power BI", "Excel"]

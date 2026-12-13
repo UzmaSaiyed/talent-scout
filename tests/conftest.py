@@ -34,7 +34,6 @@ DEFAULT_DRAFT = MarketBrief(
         for name, text in {
             "salary": "{salary_median} from {salary_base}",
             "demand": "demand",
-            "disclosure": "{disclosure}",
             "recency": "{recent_postings} in {recent_window}",
             "employers": "{top_employer}",
             "skills": "{skill_1}",

@@ -141,7 +141,7 @@ def test_main_prints_top_skills(mock_llm, adzuna_response, capsys):
     cli.main(["Data Analyst, Bangalore", "--auto-approve"])
     assert (
         "Top skills (from 44 of 44 postings):\n"
-        "- sql: 44 (100%) | Medium (44 postings, enough for High; 95% Wilson interval is "
+        "- SQL: 44 (100%) | Medium (44 postings, enough for High; 95% Wilson interval is "
     ) in (output := capsys.readouterr().out)
     assert "; capped at Medium)\nNote: descriptions are truncated, so shares are a lower bound.\n" in (
         output
@@ -200,9 +200,9 @@ def test_main_shows_a_skipped_batch(mock_llm, adzuna_response, capsys):
 
 
 def test_format_skill():
-    item = {"skill": "sql", "count": 3, "share": 0.25, "confidence": "Medium"}
+    item = {"skill": "sql", "label": "SQL", "count": 3, "share": 0.25, "confidence": "Medium"}
     item["confidence_reason"] = "why"
-    assert cli.format_skill(item) == "sql: 3 (25%) | Medium (why)"
+    assert cli.format_skill(item) == "SQL: 3 (25%) | Medium (why)"
 
 
 def test_main_prints_stats_without_postings(mock_llm, capsys):
