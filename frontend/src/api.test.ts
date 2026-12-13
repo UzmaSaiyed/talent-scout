@@ -30,6 +30,14 @@ test.each<{ answer: Answer }>([{ answer: "approve" }, { answer: ["Data", "Bangal
   },
 );
 
+test("a refusal keeps its status", async () => {
+  mockFetch('{"detail":"Come back tomorrow."}', 429);
+  await expect(startRun("x")).rejects.toMatchObject({
+    message: "Come back tomorrow.",
+    status: 429,
+  });
+});
+
 test.each([
   ['{"detail":"This run was not found."}', 404, "This run was not found."],
   ['{"detail":[{"msg":"technical"}]}', 422, UNEXPECTED],

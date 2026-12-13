@@ -1,9 +1,20 @@
 import { useState, type FormEvent } from "react";
-import { MAX_TEXT_LENGTH, resumeRun, startRun } from "./api";
+import { ApiError, MAX_TEXT_LENGTH, resumeRun, startRun } from "./api";
 import { BriefView } from "./components/BriefView";
 import { ClarifyForm } from "./components/ClarifyForm";
 import { PlanReview } from "./components/PlanReview";
 import type { Answer, RunResponse } from "./types";
+
+interface Problem {
+  message: string;
+  /** The HTTP status, if the API refused the request. */
+  status?: number;
+}
+
+/** Headings for the refusals that are not a fault of the server. */
+const HEADINGS: Record<number, string> = {
+  429: "The demo has reached its limit for today.",
+};
 
 export default function App() {
   const [request, setRequest] = useState("");
@@ -11,7 +22,7 @@ export default function App() {
   // Counts the responses. Used as a key, so that each new pause starts with empty inputs.
   const [step, setStep] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Problem | null>(null);
 
   async function send(call: Promise<RunResponse>) {
     setLoading(true);
@@ -20,10 +31,13 @@ export default function App() {
       const response = await call;
       setRun(response);
       setStep((current) => current + 1);
-      if (response.status === "error") setError(response.error);
+      if (response.status === "error") setError({ message: response.error });
     } catch (problem) {
       // The run is kept, so that the user can correct the answer and send it again.
-      setError((problem as Error).message);
+      setError({
+        message: (problem as Error).message,
+        status: problem instanceof ApiError ? problem.status : undefined,
+      });
     } finally {
       setLoading(false);
     }
@@ -85,12 +99,13 @@ export default function App() {
       {loading && (
         <div className="loading" role="status">
           <span className="spinner" aria-hidden="true" />
-          Working on it. This can take a minute or so.
+          Working on it. This can take a minute or so, and a minute more if the server was asleep.
         </div>
       )}
       {error && (
-        <div className="error" role="alert">
-          <strong>Sorry, that did not work.</strong> {error}
+        <div className={error.status === 429 ? "error notice" : "error"} role="alert">
+          <strong>{HEADINGS[error.status ?? 0] ?? "Sorry, that did not work."}</strong>{" "}
+          {error.message}
         </div>
       )}
 

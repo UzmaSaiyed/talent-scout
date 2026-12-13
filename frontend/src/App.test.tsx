@@ -64,9 +64,20 @@ async function startApp() {
 const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
 const field = (name: string) => screen.getByLabelText<HTMLInputElement>(name);
 
-test("Run needs a request", () => {
+test("Run needs a request", async () => {
+  const user = userEvent.setup();
   render(<App />);
   expect(button("Run").disabled).toBe(true);
+  await user.type(field("Hiring request"), "Engineer");
+  expect(button("Run").disabled).toBe(false);
+});
+
+test("the daily limit is shown as a notice", async () => {
+  mockReplies(429);
+  await startApp();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("The demo has reached its limit for today.");
+  expect(alert.className).toBe("error notice");
 });
 
 test("a spinner shows and the form is disabled while waiting", async () => {
